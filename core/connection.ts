@@ -26,7 +26,7 @@ export function requestFor(settings: Settings, messages: Message[]): { url: stri
     return {
       url: `${endpoint}${/\/v1$/.test(endpoint) ? '' : '/v1'}/messages`,
       // The request carries the extension's Origin, which the API refuses without this opt-in.
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+      headers: { 'content-type': 'application/json', ...(apiKey ? { 'x-api-key': apiKey } : {}), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
       // No sampling parameters (current Claude models reject them) and no JSON
       // mode in this format; the system prompt asks for JSON.
       body: { model, max_tokens, ...(system ? { system } : {}), messages: messages.filter(m => m.role === 'user').map(({ role, content }) => ({ role, content })), stream: true,
@@ -36,12 +36,11 @@ export function requestFor(settings: Settings, messages: Message[]): { url: stri
   const preset = providerById(resolveProvider(settings));
   return {
     url: `${endpoint}/chat/completions`,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-    // 'off' defaults to DeepSeek's switch (also GLM and DeepSeek gateways):
-    // these think by default, which can use the whole output budget and leave
-    // no translation. Presets whose address matches use their own switch.
+    headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+    // 'off' uses only the preset's verified switch. Custom gateways/relays vary
+    // widely and often reject proprietary fields, so send no thinking parameter.
     body: { model, messages, [preset?.tokenField ?? 'max_tokens']: max_tokens, temperature: 1.0, stream: true, stream_options: { include_usage: true }, response_format: { type: 'json_object' },
-      ...(thinking === 'off' ? preset?.off ?? { thinking: { type: 'disabled' } } : thinking !== 'default' ? { reasoning_effort: thinking } : {}) },
+      ...(thinking === 'off' ? (preset?.off ?? {}) : thinking !== 'default' ? { reasoning_effort: thinking } : {}) },
   };
 }
 // Provider's own error text, so a wrong model ID or unsupported thinking level
@@ -166,8 +165,56 @@ export function jsonObject(content: string): unknown {
   return JSON.parse(begin >= 0 && end > begin ? content.slice(begin, end + 1) : content);
 }
 export async function testConnection(settings: Settings, signal?: AbortSignal, record?: UsageRecorder): Promise<ConnectionResult> {
+  const start = performance.now();
   const result = await complete(settings, [{ role: 'user', content: 'Translate Hello to Simplified Chinese. Respond with JSON: {"translation":"..."}.' }], signal, record);
   try { if (typeof (jsonObject(result.content) as { translation?: unknown }).translation !== 'string') throw new Error(); }
   catch { throw new ApiError('连接已建立，但响应格式不正确。'); }
-  return { testedAt: new Date().toISOString() };
+  return { testedAt: new Date().toISOString(), latencyMs: Math.round(performance.now() - start) };
+}
+
+export async function fetchModels(config: Pick<Settings, 'format' | 'endpoint' | 'apiKey'>, signal?: AbortSignal): Promise<string[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  const anthropic = config.format === 'anthropic';
+  const url = anthropic
+    ? `${config.endpoint}${/\/v1$/.test(config.endpoint) ? '' : '/v1'}/models`
+    : `${config.endpoint}/models`;
+  const headers: Record<string, string> = anthropic
+    ? { ...(config.apiKey ? { 'x-api-key': config.apiKey } : {}), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
+    : config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {};
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers,
+      credentials: 'omit',
+      redirect: 'error',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+    });
+    if (response.status === 401 || response.status === 403) throw new ApiError('Key 未通过验证，无法获取模型列表。', 'stop');
+    if (!response.ok) {
+      const msg = await providerMessage(response, config.apiKey);
+      throw new ApiError(`获取模型列表失败（${response.status}）。${msg ? `服务返回：${msg}` : ''}`);
+    }
+    const payload = await response.json().catch(() => null) as { data?: unknown[]; models?: unknown[] } | null;
+    const raw = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.models) ? payload.models : [];
+    const ids = [...new Set(raw.flatMap(item => {
+      if (typeof item === 'string' && item.trim()) return [item.trim()];
+      if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+        const id = (item as { id: string }).id.trim();
+        return id ? [id] : [];
+      }
+      return [];
+    }))].sort((a, b) => a.localeCompare(b));
+    if (!ids.length) throw new ApiError('服务未返回可用的模型列表，请手动填写模型 ID。');
+    return ids.slice(0, 300);
+  } catch (error) {
+    if (signal?.aborted) throw new DOMException('请求已取消。', 'AbortError');
+    if (controller.signal.aborted) throw new ApiError('获取模型列表超时，请手动填写模型 ID。');
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('无法拉取模型列表，请检查服务地址或手动填写模型 ID。');
+  } finally {
+    clearTimeout(timeout);
+  }
 }

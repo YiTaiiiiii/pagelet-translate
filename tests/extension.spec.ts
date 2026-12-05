@@ -40,6 +40,10 @@ test.beforeAll(async () => {
     if (request.url?.startsWith('/redirect/')) { response.writeHead(302, { Location: '/leaked/chat/completions' }).end(); return; }
     if (request.url?.startsWith('/empty/')) { response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"choices":[]}'); return; }
     if (request.url?.startsWith('/cookie')) { response.writeHead(200, { 'Set-Cookie': 'private-cookie=do-not-send; Path=/' }).end('fixture'); return; }
+    if (request.method === 'GET' && request.url?.endsWith('/models')) {
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fetched-model-a' }, { id: 'fetched-model-b' }] }));
+      return;
+    }
     if (request.method === 'POST') {
       inFlight++; peak = Math.max(peak, inFlight); response.once('close', () => { inFlight--; });
       if (held) await new Promise<void>(resolveHeld => releases.push(resolveHeld));
@@ -118,7 +122,6 @@ test.afterEach(async () => { held = false; for (const release of releases.splice
 
 async function fillEndpoint(path = '/v1') {
   await page.getByLabel('API Key', { exact: true }).fill(FAKE_KEY);
-  await page.getByRole('button', { name: /服务地址/ }).click();
   await page.getByLabel('API 服务地址').fill(`${endpoint}${path}`);
 }
 
@@ -150,11 +153,16 @@ test('保存只写本地，重新打开保留设置，弹窗模式持久化', as
   await expect(page.getByRole('button', { name: '仅看译文' })).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('标准 OAI 请求真实经过扩展后台，Key 不进入正文、Cookie 或响应提示', async () => {
+test('标准 OAI 请求真实经过扩展后台，Key 不进入正文、Cookie 或响应提示，支持拉取模型', async () => {
   const cookiePage = await context.newPage();
   await cookiePage.goto(`${endpoint}/cookie`);
   await cookiePage.close();
   await fillEndpoint();
+  await page.getByRole('button', { name: '拉取' }).click();
+  await expect(page.getByRole('button', { name: 'fetched-model-a' })).toBeVisible();
+  await page.getByRole('button', { name: 'fetched-model-b' }).click();
+  await expect(page.getByLabel('模型 ID')).toHaveValue('fetched-model-b');
+  await page.getByLabel('模型 ID').fill('deepseek-flash');
   await page.getByRole('button', { name: '测试连接', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('deepseek-flash 已返回文字');
   expect(requests).toHaveLength(1);
@@ -165,16 +173,15 @@ test('标准 OAI 请求真实经过扩展后台，Key 不进入正文、Cookie �
   expect(request.headers.referer).toBeUndefined();
   expect(request.body.model).toBe('deepseek-flash');
   expect(request.body.stream).toBe(true);
-  expect(Object.keys(request.body).sort()).toEqual(['max_tokens','messages','model','response_format','stream','stream_options','temperature','thinking']);
+  expect(Object.keys(request.body).sort()).toEqual(['max_tokens','messages','model','response_format','stream','stream_options','temperature']);
   expect(JSON.stringify(request.body)).not.toContain(FAKE_KEY);
   expect(await page.getByRole('status').textContent()).not.toContain(FAKE_KEY);
-  await page.getByRole('button', { name: '保存设置' }).click();
   await page.reload();
   const testedAt = await page.evaluate(async () => ((await chrome.storage.local.get('settings.v1'))['settings.v1'] as { testedAt: string | null }).testedAt);
   expect(testedAt).toBeTruthy();
   await page.getByLabel('API Key', { exact: true }).fill(`${FAKE_KEY}-changed`);
   await page.getByRole('button', { name: '保存设置' }).click();
-  await expect(page.getByRole('status')).toContainText('设置已保存');
+  await expect(page.getByRole('status')).toContainText('已保存到本机');
   expect(await page.evaluate(async () => ((await chrome.storage.local.get('settings.v1'))['settings.v1'] as { testedAt: string | null }).testedAt)).toBeNull();
 });
 
@@ -204,7 +211,7 @@ test('拒绝重定向和空结果，不伪造连接成功', async () => {
   await expect(page.getByRole('alert')).toContainText('没有返回 OAI');
 });
 
-test('选择服务商填入地址、格式、模型和思考强度并清空 Key，手动修改地址或格式切到自定义', async () => {
+test('多配置切换保留各自 Key；选择服务商填入预设，手动修改地址切到自定义', async () => {
   const provider = page.getByLabel('服务商'), model = page.getByLabel('模型 ID'), thinking = page.getByLabel('思考强度'), key = page.getByLabel('API Key', { exact: true });
   const format = (name: string) => page.getByRole('button', { name, exact: true });
   await expect(provider).toHaveValue('deepseek');
@@ -212,13 +219,41 @@ test('选择服务商填入地址、格式、模型和思考强度并清空 Key�
   await expect(thinking).toHaveValue('off');
   await expect(page.getByRole('link', { name: '获取 Key' })).toHaveAttribute('href', 'https://platform.deepseek.com/api_keys');
   await key.fill(FAKE_KEY);
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect(page.getByRole('status')).toContainText('已保存到本机');
+  // Add an incomplete draft profile; switching back and saving the first profile still succeeds.
+  await page.getByRole('button', { name: '新增配置' }).click();
+  await expect(provider).toHaveValue('custom');
+  await expect(thinking).toHaveValue('default');
+  await page.getByRole('tab', { name: 'DeepSeek' }).click();
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect(page.getByRole('status')).toContainText('已保存到本机');
+  // Complete the second profile for a custom gateway; first profile's key stays intact.
+  await page.getByRole('tab', { name: '自定义服务 2' }).click();
+  await page.getByLabel('配置名称').fill('本地中转');
+  await page.getByLabel('API 服务地址').fill(`${endpoint}/v1`);
+  await key.fill('second-profile-key');
+  await model.fill('fixture-model');
+  await page.getByRole('button', { name: '设为当前使用' }).click();
+  await expect(page.getByRole('status')).toContainText('已保存到本机');
+  await page.getByRole('tab', { name: 'DeepSeek' }).click();
+  await expect(key).toHaveValue(FAKE_KEY);
+  await page.getByRole('tab', { name: '本地中转' }).click();
+  await expect(key).toHaveValue('second-profile-key');
+  await page.getByRole('button', { name: '测试连接', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('fixture-model 已返回文字');
+  expect(requests.map(request => request.body.model)).toEqual(['fixture-model']);
+  // Deleting a saved profile persists immediately.
+  await page.getByRole('button', { name: '删除此配置' }).click();
+  await expect(page.getByRole('status')).toContainText('已删除配置');
+  await page.reload();
+  await expect(page.getByRole('tab', { name: '本地中转' })).toHaveCount(0);
+  // Provider switching on the current profile fills preset fields and clears key.
   await provider.selectOption({ label: 'Kimi' });
   await expect(key).toHaveValue('');
   await expect(model).toHaveValue('kimi-k3.1-pro-highspeed');
   await expect(thinking).toHaveValue('low');
   await expect(format('OpenAI 兼容')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByRole('button', { name: /服务地址/ })).toContainText('api.moonshot.cn');
-  expect(await page.locator('#model-options option').evaluateAll(options => options.map(option => (option as HTMLOptionElement).value))).toEqual(['kimi-k3.1-pro-highspeed', 'kimi-k3.1-pro']);
   await provider.selectOption('anthropic');
   await expect(format('Anthropic 兼容')).toHaveAttribute('aria-pressed', 'true');
   await expect(model).toHaveValue('claude-haiku-5-5');
@@ -226,19 +261,6 @@ test('选择服务商填入地址、格式、模型和思考强度并清空 Key�
   await format('OpenAI 兼容').click();
   await expect(provider).toHaveValue('custom');
   await expect(page.getByRole('link', { name: '获取 Key' })).toHaveCount(0);
-  await provider.selectOption('openrouter');
-  await key.fill(FAKE_KEY);
-  await page.getByRole('button', { name: /服务地址/ }).click();
-  await page.getByLabel('API 服务地址').fill(`${endpoint}/v1`);
-  await expect(provider).toHaveValue('custom');
-  await expect(key).toHaveValue(FAKE_KEY);
-  await model.fill('');
-  await page.getByRole('button', { name: '保存设置' }).click();
-  await expect(page.getByRole('alert')).toContainText('请填写模型 ID');
-  await model.fill('fixture-model');
-  await page.getByRole('button', { name: '测试连接', exact: true }).click();
-  await expect(page.getByRole('status')).toContainText('fixture-model 已返回文字');
-  expect(requests.map(request => request.body.model)).toEqual(['fixture-model']);
 });
 
 test('模型和思考强度保存后保留，旧版设置按地址和格式匹配服务商', async () => {
@@ -247,7 +269,7 @@ test('模型和思考强度保存后保留，旧版设置按地址和格式匹�
   await model.fill('deepseek-v4-pro');
   await thinking.selectOption({ label: '中' });
   await page.getByRole('button', { name: '保存设置' }).click();
-  await expect(page.getByRole('status')).toContainText('设置已保存');
+  await expect(page.getByRole('status')).toContainText('已保存到本机');
   await page.reload();
   await expect(provider).toHaveValue('deepseek');
   await expect(model).toHaveValue('deepseek-v4-pro');
@@ -266,7 +288,7 @@ test('模型和思考强度保存后保留，旧版设置按地址和格式匹�
   await expect(provider).toHaveValue('custom');
   await expect(page.getByLabel('API 服务地址')).toHaveValue(`${endpoint}/v1`);
   await page.getByRole('button', { name: '保存设置' }).click();
-  await expect(page.getByRole('status')).toContainText('设置已保存');
+  await expect(page.getByRole('status')).toContainText('已保存到本机');
   expect(await page.evaluate(async () => (await chrome.storage.local.get('settings.v1'))['settings.v1'])).toMatchObject({ provider: 'custom', format: 'openai', model: 'deepseek-flash', thinking: 'off' });
   expect(requests).toHaveLength(0);
 });
@@ -278,7 +300,6 @@ test('实际安装后的首次配置与弹窗截图', async () => {
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: 'test-results/extension-settings-dark.png', fullPage: true, animations: 'disabled' });
   await page.getByLabel('服务商').selectOption('ollama');
-  await page.getByRole('button', { name: /服务地址/ }).click();
   await page.screenshot({ path: 'test-results/extension-settings-endpoint-dark.png', fullPage: true, animations: 'disabled' });
   await page.emulateMedia({ colorScheme: 'light' });
   await page.screenshot({ path: 'test-results/extension-settings-endpoint-light.png', fullPage: true, animations: 'disabled' });
@@ -834,26 +855,21 @@ test('失败段落在网页上原地重试，只重发这一段，不触发网�
   await expect.poll(async () => (await page.evaluate(() => chrome.runtime.sendMessage({ type: 'pagelet-get-state' }))).data.failed).toBe(0);
 });
 
-test('仅看译文时悬停段落显示原文，双语模式和恢复后不显示', async () => {
+test('悬停已翻译段落不弹出任何浮层（双语和仅看译文模式）', async () => {
   const reader = await readPage();
   await toggleReader();
+  await expect(reader.locator('#update [data-pagelet-output]')).toContainText('译：');
+  await reader.locator('#update').hover();
+  await reader.waitForTimeout(600);
+  await expect(reader.locator('pagelet-bar, pagelet-peek')).toHaveCount(0);
   await switchMode('translated');
   await expect(reader.locator('#update')).toContainText('译：');
   await reader.locator('#update').hover();
-  const card = reader.locator('pagelet-peek .card');
-  await expect(card).toBeVisible();
-  await expect(card).toContainText('A useful tool keeps the page readable.');
-  await reader.mouse.move(5, 5);
-  await expect(card).toBeHidden();
-  await switchMode('bilingual');
-  await reader.locator('#update').hover();
-  await reader.waitForTimeout(700);
-  await expect(card).toBeHidden();
-  const sent = JSON.stringify(requests.map(request => request.body));
-  expect(sent).not.toContain('原文');
+  await reader.waitForTimeout(600);
+  await expect(reader.locator('pagelet-bar, pagelet-peek')).toHaveCount(0);
 });
 
-test('总是翻译此网站：当前页立即开始，同站新标签页自动翻译，关闭后不再自动', async () => {
+test('总是翻译此网站：当前页立即开始，同站新标签页自动翻译，可在设置页管理并移除', async () => {
   const reader = await readPage();
   const enable = await page.evaluate(() => chrome.runtime.sendMessage({ type: 'save-auto-site', enabled: true }));
   expect(enable.ok, enable.error).toBe(true);
@@ -861,11 +877,14 @@ test('总是翻译此网站：当前页立即开始，同站新标签页自动�
   await expect(reader.locator('#update [data-pagelet-output]')).toContainText('译：');
   const site = await page.evaluate(() => chrome.runtime.sendMessage({ type: 'get-auto-site' }));
   expect(site.data).toEqual({ site: 'https://127.0.0.1', enabled: true });
+  await page.reload();
+  await expect(page.getByText('https://127.0.0.1', { exact: true })).toBeVisible();
   const second = await context.newPage(); readers.push(second);
   await second.goto(`${endpoint}/many`); await second.bringToFront();
   await expect(second.locator('[data-pagelet-output]').first()).toContainText('译：');
-  const disable = await page.evaluate(() => chrome.runtime.sendMessage({ type: 'save-auto-site', enabled: false }));
-  expect(disable.ok, disable.error).toBe(true);
+  await page.bringToFront();
+  await page.getByRole('button', { name: '移除' }).click();
+  await expect(page.getByText('https://127.0.0.1', { exact: true })).toHaveCount(0);
   const third = await context.newPage(); readers.push(third);
   const before = requests.length;
   await third.goto(`${endpoint}/units`); await third.bringToFront();
@@ -889,57 +908,23 @@ test('双语译文分层：标题译文小一号，正文译文稍淡，中文�
   expect(look.lineHeight).toBeCloseTo(1.7, 1);
 });
 
-test('悬停段落出现操作条：单段改回原文再切回不发请求，重译只重发这一段且跳过缓存', async () => {
-  const reader = await readPage();
-  await toggleReader();
-  await expect(reader.locator('#update [data-pagelet-output]')).toContainText('译：');
-  const bar = reader.locator('pagelet-bar .bar');
-  await reader.locator('#update').hover();
-  await expect(bar.getByRole('button', { name: '原文' })).toBeVisible();
-  const before = requests.length;
-  await bar.getByRole('button', { name: '原文' }).click();
-  await expect(reader.locator('#update [data-pagelet-output]')).toHaveCount(0);
-  await expect(reader.locator('#rich [data-pagelet-output]')).toHaveCount(1);
-  await reader.mouse.move(5, 5); await reader.locator('#update').hover();
-  await bar.getByRole('button', { name: '译文' }).click();
-  await expect(reader.locator('#update [data-pagelet-output]')).toContainText('译：');
-  expect(requests).toHaveLength(before);
-  await reader.mouse.move(5, 5); await reader.locator('#update').hover();
-  await bar.getByRole('button', { name: '重译' }).click();
-  await expect.poll(() => requests.length).toBe(before + 1);
-  const items = JSON.parse((requests.at(-1)!.body.messages as { content: string }[])[2]!.content).items;
-  expect(items.map((item: { text: string }) => item.text)).toEqual(['A useful tool keeps the page readable.']);
-  await expect(reader.locator('#update [data-pagelet-output]')).toContainText('译：');
-  expect(reader.url()).toBe(`${endpoint}/page`);
-});
-
 const sentTexts = () => requests.filter(r => (r.body.messages as unknown[] | undefined)?.length === 3).flatMap(r => JSON.parse((r.body.messages as { content: string }[])[2]!.content).items.map((item: { text: string }) => item.text) as string[]);
 
-test('操作条不盖住段落右侧紧挨的侧栏；模型原样返回的段落标“原文已保留”', async () => {
+test('中文含外文产品名本地跳过，模型原样返回不显示译文也不弹悬停条', async () => {
   const reader = await readPage();
   await reader.locator('main').evaluate(main => {
-    main.insertAdjacentHTML('afterbegin', '<div id="cols" style="display:flex;gap:4px"><p id="col" style="flex:1;margin:0">A column paragraph sits right next to a sidebar here.</p><aside id="side" style="width:260px;flex:none">Sidebar text that must stay readable.</aside></div><p id="kept">Lol-kept, ok!</p><p id="mixed">我观察了x简中ai区两个月了,我的claude账号已经3个月了,codex什么时候重置啊!!!kimi太贵了</p>');
+    main.insertAdjacentHTML('afterbegin', '<p id="kept">Lol-kept, ok!</p><p id="mixed">我观察了x简中ai区两个月了,我的claude账号已经3个月了,codex什么时候重置啊!!!kimi太贵了</p>');
   });
   await toggleReader();
-  await expect(reader.locator('#col [data-pagelet-output]')).toContainText('译：');
-  // Chinese with English product names: decided locally, never sent.
   await expect.poll(() => sentTexts().some(text => text.includes('Lol-kept'))).toBe(true);
   expect(sentTexts().some(text => text.includes('claude'))).toBe(false);
   await expect(reader.locator('#mixed [data-pagelet-output], #kept [data-pagelet-output]')).toHaveCount(0);
-  const bar = reader.locator('pagelet-bar .bar');
-  await reader.locator('#col').hover();
-  await expect(bar.getByRole('button', { name: '原文' })).toBeVisible();
-  const [b, side] = [await bar.boundingBox(), await reader.locator('#side').boundingBox()];
-  expect(b!.x + b!.width <= side!.x || b!.y + b!.height <= side!.y).toBe(true);
-  await reader.mouse.move(5, 5);
-  await expect.poll(() => reader.evaluate(() => getComputedStyle(document.querySelector('#kept')!).opacity)).toBe('1');
   await reader.locator('#kept').hover();
-  await expect(bar).toContainText('原文已保留');
-  await expect(bar.getByRole('button', { name: '原文' })).toHaveCount(0);
-  await expect(bar.getByRole('button', { name: '重译' })).toBeVisible();
+  await reader.waitForTimeout(500);
+  await expect(reader.locator('pagelet-bar')).toHaveCount(0);
 });
 
-test('页面角落显示翻译进度，完成后消失；失败时显示重试', async () => {
+test('页面角落显示翻译进度，完成后消失；失败时显示重试；可在设置中关闭', async () => {
   const reader = await readPage();
   held = true;
   await toggleReader();
@@ -950,8 +935,11 @@ test('页面角落显示翻译进度，完成后消失；失败时显示重试',
   await expect(chip).toContainText('已翻译');
   await expect(chip).not.toHaveClass(/shown/, { timeout: 4000 });
   await reader.locator('main').evaluate(main => { main.insertAdjacentHTML('afterbegin', '<p id="broken">Test malformed-response handling here.</p>'); });
-  await expect(chip).toContainText('1 段翻译失败');
+  await expect(chip).toContainText('1 段失败');
   await expect(chip.getByRole('button', { name: '重试' })).toBeVisible();
+  // Toggling corner progress off hides it immediately without resetting the page.
+  await page.evaluate(() => chrome.runtime.sendMessage({ type: 'save-preferences', patch: { showProgress: false } }));
+  await expect(chip).not.toHaveClass(/shown/);
 });
 
 test('X 长文：翻译标题和正文段落，跳过代码块和操作按钮', async () => {

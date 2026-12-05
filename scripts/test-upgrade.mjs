@@ -147,7 +147,7 @@ try {
   expect(requests.length).toBe(2);
   const sources = JSON.parse(requests.at(-1).messages.at(-1).content).items.map(item => item.text);
   expect(new Set(sources).size).toBe(3);
-  await expect(popup.locator('summary')).toContainText('本页 1 次 · 120 token');
+  await expect(popup.getByRole('button', { name: /消耗记录/ })).toContainText('本页 1 次 · 120 token');
   await popup.getByRole('button', { name: '仅看译文' }).click();
   await expect(app.reader.locator('main h1')).toContainText('译：');
   await popup.getByRole('button', { name: '恢复原文' }).click();

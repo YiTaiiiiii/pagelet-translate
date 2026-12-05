@@ -189,6 +189,20 @@ export function render(view: View, translated: string, mode: DisplayMode, langua
 }
 
 const FLOW = ['flex','inline-flex','grid','inline-grid'];
+
+function isDarkSurface(element: Element | null): boolean {
+  for (let current: Element | null = element; current; current = current.parentElement) {
+    const bg = getComputedStyle(current).backgroundColor;
+    const match = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/.exec(bg);
+    if (!match) continue;
+    const alpha = match[4] === undefined ? 1 : Number(match[4]);
+    if (alpha < 0.15) continue;
+    const luminance = (0.2126 * Number(match[1]) + 0.7152 * Number(match[2]) + 0.0722 * Number(match[3])) / 255;
+    return luminance < 0.45;
+  }
+  return matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
 // A small marker right after the paragraph: a dim "⋯" while its translation
 // is on the way, or an in-place retry when it failed. It never joins the
 // paragraph's own nodes, extraction or feed boundaries.
@@ -209,11 +223,12 @@ export function setHint(view: View, kind: HintKind, message = '', retry?: () => 
     hint.style.cssText = base + 'pointer-events:none;opacity:.45;';
     hint.animate?.([{ opacity: .2 }, { opacity: .7 }], { duration: 800, iterations: Infinity, direction: 'alternate', easing: 'ease-in-out' });
   } else {
+    const dark = isDarkSurface(parent);
     hint.setAttribute('role', 'button');
     hint.tabIndex = 0;
     hint.title = message;
     hint.textContent = '翻译失败 · 重试';
-    hint.style.cssText = base + 'display:inline-block;margin-inline-start:.5em;padding:0 .45em;border-radius:4px;font-size:.8em;line-height:1.6;vertical-align:baseline;color:#d92d20;background:rgba(217,45,32,.1);cursor:pointer;';
+    hint.style.cssText = base + `display:inline-block;margin-inline-start:.5em;padding:0 .45em;border-radius:4px;font-size:.8em;line-height:1.6;vertical-align:baseline;color:${dark ? '#fca5a5' : '#b91c1c'};background:${dark ? 'rgba(248,113,113,.16)' : 'rgba(185,28,28,.09)'};cursor:pointer;`;
     // Sites such as X open the post on any click inside its text.
     for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup']) hint.addEventListener(type, event => event.stopPropagation());
     const act = (event: Event) => { event.preventDefault(); event.stopPropagation(); retry?.(); };

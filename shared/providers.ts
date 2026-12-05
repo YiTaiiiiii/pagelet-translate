@@ -1,9 +1,8 @@
 import { normalizeEndpoint, type ApiFormat, type Thinking } from './settings';
 
-// Fill-in data for the settings page. Models are suggestions (first is the
-// default pick, chosen for cheap, fast translation); the user can type any ID.
-// thinking is the value that suits translation: 'off' where the provider can
-// turn thinking off, else the lowest level it accepts.
+// Fill-in presets for the settings page. Models are suggestions (first is the
+// default pick, chosen for cheap, fast translation); the user can type any ID
+// or fetch the provider's /models list.
 export interface Provider {
   id: string;
   name: string;
@@ -13,9 +12,9 @@ export interface Provider {
   thinking: Thinking;
   keyUrl?: string;
   note?: string;
-  // OpenAI format only: the provider's own switch for thinking 'off' when it
-  // is not DeepSeek's thinking.type field ({} when thinking cannot be turned off),
-  // and the output-limit field when it is not max_tokens.
+  // OpenAI format only: the provider's own switch for thinking 'off' ({} when
+  // thinking cannot be turned off or should not send a custom field), and the
+  // output-limit field when it is not max_tokens.
   off?: Record<string, unknown>;
   tokenField?: 'max_completion_tokens';
 }
@@ -24,7 +23,7 @@ export const CUSTOM_PROVIDER = 'custom';
 
 export const PROVIDERS: Provider[] = [
   // https://api-docs.deepseek.com/ , https://api-docs.deepseek.com/guides/thinking_mode
-  { id: 'deepseek', name: 'DeepSeek', format: 'openai', endpoint: 'https://api.deepseek.com', models: ['deepseek-flash', 'deepseek-v4-pro'], thinking: 'off', keyUrl: 'https://platform.deepseek.com/api_keys' },
+  { id: 'deepseek', name: 'DeepSeek', format: 'openai', endpoint: 'https://api.deepseek.com', models: ['deepseek-flash', 'deepseek-v4-pro'], thinking: 'off', keyUrl: 'https://platform.deepseek.com/api_keys', off: { thinking: { type: 'disabled' } } },
   // https://developers.openai.com/api/docs/models (gpt-6-luna and gpt-6.1-terra accept reasoning effort none)
   { id: 'openai', name: 'OpenAI', format: 'openai', endpoint: 'https://api.openai.com/v1', models: ['gpt-6-luna', 'gpt-6.1-terra'], thinking: 'off', keyUrl: 'https://platform.openai.com/api-keys', off: { reasoning_effort: 'none' }, tokenField: 'max_completion_tokens' },
   // https://platform.claude.com/docs/en/api/overview ; Opus and Sonnet 5.5 reject thinking disabled, Haiku 5.5 accepts it.
@@ -38,11 +37,11 @@ export const PROVIDERS: Provider[] = [
   // https://platform.kimi.com/docs/guide/start-using-kimi-api , https://platform.kimi.com/docs/guide/use-thinking-models ; K3.1 always reasons.
   { id: 'kimi', name: 'Kimi', format: 'openai', endpoint: 'https://api.moonshot.cn/v1', models: ['kimi-k3.1-pro-highspeed', 'kimi-k3.1-pro'], thinking: 'low', keyUrl: 'https://platform.kimi.com/console/api-keys', off: {} },
   // https://docs.bigmodel.cn/cn/guide/start/quick-start , https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode ; GLM-5.3 forces thinking.
-  { id: 'zhipu', name: '智谱 GLM', format: 'openai', endpoint: 'https://open.bigmodel.cn/api/paas/v4', models: ['glm-4.7-flashx', 'glm-4.7-flash', 'glm-5.2'], thinking: 'off', keyUrl: 'https://bigmodel.cn/usercenter/proj-mgmt/apikeys' },
+  { id: 'zhipu', name: '智谱 GLM', format: 'openai', endpoint: 'https://open.bigmodel.cn/api/paas/v4', models: ['glm-4.7-flashx', 'glm-4.7-flash', 'glm-5.2'], thinking: 'off', keyUrl: 'https://bigmodel.cn/usercenter/proj-mgmt/apikeys', off: { thinking: { type: 'disabled' } } },
   // https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope , https://help.aliyun.com/zh/model-studio/deep-thinking
   { id: 'dashscope', name: '阿里云百炼', format: 'openai', endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1', models: ['qwen3.8-flash', 'qwen-flash', 'qwen-plus'], thinking: 'off', keyUrl: 'https://bailian.console.aliyun.com/model/settings/api-key', off: { enable_thinking: false } },
   // https://docs.ollama.com/api/openai-compatibility , https://docs.ollama.com/faq (extension origins are not allowed by default)
-  { id: 'ollama', name: 'Ollama 本机', format: 'openai', endpoint: 'http://localhost:11434/v1', models: [], thinking: 'off', off: { reasoning_effort: 'none' }, note: '需设置 OLLAMA_ORIGINS=chrome-extension://*；Key 可填任意内容。' },
+  { id: 'ollama', name: 'Ollama 本机', format: 'openai', endpoint: 'http://localhost:11434/v1', models: [], thinking: 'default', off: { reasoning_effort: 'none' }, note: '需设置 OLLAMA_ORIGINS=chrome-extension://*；本机或局域网服务可留空 API Key。' },
 ];
 
 export function providerById(id: string): Provider | undefined {

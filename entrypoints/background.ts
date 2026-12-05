@@ -1,17 +1,36 @@
 import { defineBackground } from 'wxt/utils/define-background';
 import { browser } from 'wxt/browser';
-import { DEFAULT_SETTINGS, STORAGE_KEY, AUTO_SITES_KEY, parseSettings, permissionOrigin, siteOf, sitePattern, type Settings } from '../shared/settings';
+import {
+  STORAGE_KEY,
+  AUTO_SITES_KEY,
+  allowsEmptyKey,
+  applyActiveProfile,
+  hydrateSettings,
+  isProfileReady,
+  normalizeEndpoint,
+  parseSettings,
+  permissionOrigin,
+  siteOf,
+  sitePattern,
+  type Settings,
+} from '../shared/settings';
 import { IDLE_STATE, SESSION_KEY, type PageSession, type PageState } from '../shared/translation';
-import { testConnection, ApiError } from '../core/connection';
+import { testConnection, fetchModels, ApiError } from '../core/connection';
+import { checkForUpdate } from '../core/update';
 import { translate } from '../core/translate';
 import { RequestQueue } from '../core/queue';
 import { parseLanguages, type LanguagePair } from '../shared/languages';
 import { USAGE_KEY, USAGE_LIMIT, type UsageRecord, type UsageRecorder } from '../shared/usage';
+import { UPDATE_KEY, UPDATE_CHECK_INTERVAL_MS, hydrateUpdateState, normalizeVersion, type UpdateState } from '../shared/update';
 import { BUILD_VERSION, REFRESH_PAGE } from '../shared/runtime';
 import { parseBatch, cacheKey, serviceIdentity, EMPTY_USAGE, type PageUsage, type SegmentResult } from '../shared/engine';
 import { TranslationMemo } from '../core/memo';
 import { isBackgroundRequest, isPageState, type PageControl, type PageControlCommand, type PageMessage } from '../shared/messages';
 import { NavigationQueue, classifyNavigation, type NavigationTarget } from '../core/navigation';
+
+const UPDATE_ALARM = 'pagelet-update-check';
+
+class ConfigNeededError extends Error {}
 
 export default defineBackground(() => {
   const queue = new RequestQueue();
@@ -36,6 +55,10 @@ export default defineBackground(() => {
         }
       }
     }
+    try {
+      const existing = await browser.alarms.get(UPDATE_ALARM);
+      if (!existing) await browser.alarms.create(UPDATE_ALARM, { delayInMinutes: 30, periodInMinutes: 12 * 60 });
+    } catch { /* alarms unavailable in restricted context */ }
   })();
   function recorder(kind: UsageRecord['kind'], pair: LanguagePair, tabId?: number, documentId?: string): UsageRecorder {
     return sample => {
@@ -63,7 +86,20 @@ export default defineBackground(() => {
   }
   async function settings(): Promise<Settings> {
     const saved = (await browser.storage.local.get(STORAGE_KEY))[STORAGE_KEY];
-    return { ...DEFAULT_SETTINGS, ...(saved && typeof saved === 'object' ? saved : {}), ...parseLanguages(saved) };
+    return hydrateSettings(saved);
+  }
+  async function updateState(): Promise<UpdateState> {
+    const saved = (await browser.storage.local.get(UPDATE_KEY))[UPDATE_KEY];
+    return hydrateUpdateState(saved, BUILD_VERSION);
+  }
+  async function runUpdateCheck(force = false): Promise<UpdateState> {
+    const current = await updateState();
+    if (!force && current.checkedAt && Date.now() - Date.parse(current.checkedAt) < UPDATE_CHECK_INTERVAL_MS) {
+      return current;
+    }
+    const next = await checkForUpdate(BUILD_VERSION, current.dismissedVersion);
+    await browser.storage.local.set({ [UPDATE_KEY]: next });
+    return next;
   }
   async function autoSites(): Promise<string[]> {
     const saved = (await browser.storage.local.get(AUTO_SITES_KEY))[AUTO_SITES_KEY];
@@ -88,8 +124,10 @@ export default defineBackground(() => {
       await startTab({ id: details.tabId, url: frame.url }, undefined, current, { documentId: frame.documentId, url: frame.url }).catch(() => {});
     });
   }
-  async function permitted(config: Settings) {
-    if (!await browser.permissions.contains({ origins: [permissionOrigin(config.endpoint, config.format)] })) throw new Error('请先到设置中测试连接，允许访问模型服务。');
+  async function permitted(config: Pick<Settings, 'endpoint' | 'format'>) {
+    if (!await browser.permissions.contains({ origins: [permissionOrigin(config.endpoint, config.format)] })) {
+      throw new ConfigNeededError('尚未授予该模型服务的访问权限，请在面板或设置中允许后重试。');
+    }
   }
   async function activeTab(windowId?: number) {
     const tabs = await browser.tabs.query(windowId !== undefined ? { windowId } : { active: true, lastFocusedWindow: true });
@@ -130,7 +168,7 @@ export default defineBackground(() => {
     const current = await getState(tabId);
     if (current.enabled) {
       const session = sessions.get(tabId);
-      if (session) { session.enabled = false; queue.cancel(session.id,false); await persist(); }
+      if (session) { session.enabled = false; queue.cancel(session.id, false); await persist(); }
       return control(tabId, { action: 'stop' }, session?.documentId);
     }
     return startTab(tab);
@@ -142,7 +180,9 @@ export default defineBackground(() => {
       if (!current()) throw new DOMException('页面正在切换，请稍后再试。', 'AbortError');
     };
     check();
-    const config = parseSettings(await settings());
+    const rawConfig = await settings();
+    if (!isProfileReady(rawConfig)) throw new ConfigNeededError('请先在设置中配置模型服务与 API Key。');
+    const config = parseSettings(rawConfig);
     check();
     const pair = pairOverride ?? parseLanguages(sessions.get(tabId) ?? config);
     if (pair.sourceLanguage === pair.targetLanguage) throw new Error('源语言与目标语言相同。');
@@ -189,7 +229,7 @@ export default defineBackground(() => {
     sessions.set(tabId, session);
     // Authorize content messages before start. Do not yield between installing
     // the session and sending start to this exact document.
-    const state = await control(tabId, { action: 'start', sessionId: session.id, mode: config.mode, endpoint: serviceIdentity(config), ...pair }, documentId);
+    const state = await control(tabId, { action: 'start', sessionId: session.id, mode: config.mode, endpoint: serviceIdentity(config), showProgress: config.showProgress, ...pair }, documentId);
     check();
     await persist();
     check();
@@ -205,6 +245,17 @@ export default defineBackground(() => {
     return state;
   }
 
+  async function resetActiveSessions() {
+    for (const tabId of [...sessions.keys()]) await cancel(tabId, true);
+    await memo.clear();
+    blocked = '';
+    queue.resume();
+  }
+
+  function serviceChanged(a: Settings, b: Settings) {
+    return a.apiKey !== b.apiKey || serviceIdentity(a) !== serviceIdentity(b);
+  }
+
   browser.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     const run = async () => {
       await ready;
@@ -215,8 +266,8 @@ export default defineBackground(() => {
         const winId = sender.tab?.windowId;
         if (request.type === 'get-settings') {
           const config = await settings();
-          const tab = await activeTab(winId);
-          const session = sessions.get(tab.id!);
+          const tab = await activeTab(winId).catch(() => null);
+          const session = tab?.id !== undefined ? sessions.get(tab.id) : undefined;
           return session ? { ...config, ...parseLanguages(session) } : config;
         }
         if (request.type === 'get-usage') {
@@ -231,22 +282,56 @@ export default defineBackground(() => {
           const previous = parseLanguages(sessions.get(tab.id!) ?? await settings());
           await browser.storage.local.set({ [STORAGE_KEY]: { ...await settings(), ...pair } });
           if (wasEnabled && (pair.sourceLanguage !== previous.sourceLanguage || pair.targetLanguage !== previous.targetLanguage)) {
-            if (pair.sourceLanguage !== pair.targetLanguage) return startTab(tab,pair);
+            if (pair.sourceLanguage !== pair.targetLanguage) return startTab(tab, pair);
             const session = sessions.get(tab.id!);
-            if (session) { queue.cancel(session.id); Object.assign(session,pair,{enabled:false}); await persist(); }
+            if (session) { queue.cancel(session.id); Object.assign(session, pair, { enabled: false }); await persist(); }
             return control(tab.id!, { action: 'stop' }, session?.documentId);
           }
           const session = sessions.get(tab.id!);
-          if (session && !wasEnabled) { Object.assign(session,pair); await persist(); }
+          if (session && !wasEnabled) { Object.assign(session, pair); await persist(); }
           return getState(tab.id!);
         }
         if (request.type === 'save-settings') {
+          const previous = await settings();
           const config = parseSettings(request.settings);
-          // Changing credentials cannot silently retarget an already authorized page.
-          for (const tabId of [...sessions.keys()]) await cancel(tabId, true);
-          await memo.clear();
-          blocked = ''; queue.resume();
-          await browser.storage.local.set({ [STORAGE_KEY]: config }); return null;
+          if (serviceChanged(previous, config)) {
+            await resetActiveSessions();
+          }
+          if (previous.showProgress !== config.showProgress) {
+            for (const [id, session] of sessions) {
+              void control(id, { action: 'progress', show: config.showProgress }, session.documentId).catch(() => {});
+            }
+          }
+          await browser.storage.local.set({ [STORAGE_KEY]: config });
+          return null;
+        }
+        if (request.type === 'save-preferences') {
+          const previous = await settings();
+          const patch = request.patch as Record<string, unknown>;
+          const next: Settings = { ...previous };
+          if (patch.mode === 'bilingual' || patch.mode === 'translated') next.mode = patch.mode;
+          if (typeof patch.showProgress === 'boolean') next.showProgress = patch.showProgress;
+          if (typeof patch.autoCheckUpdate === 'boolean') next.autoCheckUpdate = patch.autoCheckUpdate;
+          if ('sourceLanguage' in patch || 'targetLanguage' in patch) {
+            Object.assign(next, parseLanguages({ sourceLanguage: patch.sourceLanguage ?? previous.sourceLanguage, targetLanguage: patch.targetLanguage ?? previous.targetLanguage }));
+          }
+          await browser.storage.local.set({ [STORAGE_KEY]: next });
+          if (previous.showProgress !== next.showProgress) {
+            for (const [id, session] of sessions) {
+              void control(id, { action: 'progress', show: next.showProgress }, session.documentId).catch(() => {});
+            }
+          }
+          return null;
+        }
+        if (request.type === 'select-profile') {
+          const previous = await settings();
+          if (!previous.profiles.some(p => p.id === request.profileId)) throw new Error('找不到对应的服务配置。');
+          const next = applyActiveProfile(previous, request.profileId);
+          if (serviceChanged(previous, next)) {
+            await resetActiveSessions();
+          }
+          await browser.storage.local.set({ [STORAGE_KEY]: next });
+          return next;
         }
         if (request.type === 'save-mode') {
           if (request.mode !== 'bilingual' && request.mode !== 'translated') throw new Error('显示方式不正确。');
@@ -259,6 +344,14 @@ export default defineBackground(() => {
           const config = parseSettings(request.settings); await permitted(config);
           return queue.add('connection-test', signal => testConnection(config, signal, recorder('connection', { sourceLanguage: 'en', targetLanguage: 'zh-CN' })));
         }
+        if (request.type === 'fetch-models') {
+          const endpoint = normalizeEndpoint(request.profile.endpoint, request.profile.format);
+          const apiKey = request.profile.apiKey.trim();
+          if (!apiKey && !allowsEmptyKey(endpoint)) throw new Error('请先填写 API Key。');
+          const config = { format: request.profile.format, endpoint, apiKey };
+          await permitted(config);
+          return queue.add('fetch-models', signal => fetchModels(config, signal));
+        }
         if (request.type === 'save-scope') {
           if (request.scope !== 'main' && request.scope !== 'all') throw new Error('翻译范围不正确。');
           return control((await activeTab(winId)).id!, { action: 'scope', scope: request.scope });
@@ -266,8 +359,7 @@ export default defineBackground(() => {
         if (request.type === 'pagelet-retry') {
           if (blocked === 'stop') throw new Error('请先检查并保存接口与账户设置。');
           blocked = ''; queue.resume();
-          // Resume all tabs paused by the shared provider limit, preserving their results.
-          for (const [id,session] of sessions) if (session.enabled) await control(id, { action: 'retry' }, session.documentId).catch(()=>{});
+          for (const [id, session] of sessions) if (session.enabled) await control(id, { action: 'retry' }, session.documentId).catch(() => {});
           return getState((await activeTab(winId)).id!);
         }
         if (request.type === 'pagelet-toggle') return toggle(winId);
@@ -289,6 +381,30 @@ export default defineBackground(() => {
           const state = await getState(tab.id!);
           return request.enabled && !state.enabled ? startTab(tab) : state;
         }
+        if (request.type === 'get-auto-sites') return autoSites();
+        if (request.type === 'add-auto-site') {
+          const site = siteOf(request.site);
+          if (!site) throw new Error('网站地址不正确。');
+          if (!await browser.permissions.contains({ origins: [sitePattern(site)] })) throw new Error('没有获得这个网站的访问授权。');
+          const sites = (await autoSites()).filter(value => value !== site);
+          sites.push(site);
+          await browser.storage.local.set({ [AUTO_SITES_KEY]: sites });
+          return sites;
+        }
+        if (request.type === 'remove-auto-site') {
+          const site = siteOf(request.site) ?? request.site;
+          const sites = (await autoSites()).filter(value => value !== site);
+          await browser.storage.local.set({ [AUTO_SITES_KEY]: sites });
+          return sites;
+        }
+        if (request.type === 'get-update-state') return updateState();
+        if (request.type === 'check-update') return runUpdateCheck(true);
+        if (request.type === 'dismiss-update') {
+          const current = await updateState();
+          const next: UpdateState = { ...current, dismissedVersion: normalizeVersion(request.version) };
+          await browser.storage.local.set({ [UPDATE_KEY]: next });
+          return next;
+        }
         if (request.type === 'pagelet-get-state') return getState((await activeTab(winId)).id!);
       }
       const tabId = sender.tab?.id;
@@ -303,11 +419,9 @@ export default defineBackground(() => {
       }
       if (request.type === 'pagelet-translate') {
         const input = parseBatch(request.input);
-        if (!session.enabled) throw new DOMException('尚未发送。','AbortError');
+        if (!session.enabled) throw new DOMException('尚未发送。', 'AbortError');
         const pair = parseLanguages(session);
         const service = serviceIdentity(parseSettings(await settings()));
-        // Finished results from any tab or earlier load of the same text,
-        // context and language are reused without a model request.
         const hashes = new Map(await Promise.all(input.items.map(async item => [item.id, await TranslationMemo.hash(cacheKey(item.text, input.context, item.supplement, pair, service))] as const)));
         const saved = input.fresh ? new Map<string, string>() : await memo.get([...hashes.values()]);
         const hits: SegmentResult[] = [];
@@ -317,27 +431,25 @@ export default defineBackground(() => {
           hits.push({ id: item.id, text }); return false;
         });
         if (!items.length) return hits;
-        if (blocked) throw new ApiError('请求已暂停，请检查面板。',blocked);
+        if (blocked) throw new ApiError('请求已暂停，请检查面板。', blocked);
         const deliver = (result: SegmentResult) => {
-          if (sessions.get(tabId!)?.id === session.id) void browser.tabs.sendMessage(tabId!, { type: 'pagelet-result', version: BUILD_VERSION, jobId: request.jobId, result } satisfies PageMessage, { documentId: session.documentId }).catch(()=>{});
+          if (sessions.get(tabId!)?.id === session.id) void browser.tabs.sendMessage(tabId!, { type: 'pagelet-result', version: BUILD_VERSION, jobId: request.jobId, result } satisfies PageMessage, { documentId: session.documentId }).catch(() => {});
         };
         hits.forEach(deliver);
         return queue.add(session.id, async signal => {
-          if (sessions.get(tabId!)?.id !== session.id || !session.enabled || !queue.wanted(session.id, request.jobId ?? '')) throw new DOMException('尚未发送。','AbortError');
+          if (sessions.get(tabId!)?.id !== session.id || !session.enabled || !queue.wanted(session.id, request.jobId ?? '')) throw new DOMException('尚未发送。', 'AbortError');
           const config = { ...parseSettings(await settings()), ...pair }; await permitted(config);
           signal.throwIfAborted();
-          // Settings and permissions can yield after a scroll. Check again at
-          // the actual send boundary; already-sent requests may finish.
-          if (!session.enabled || !queue.wanted(session.id, request.jobId ?? '') || sessions.get(tabId!)?.id !== session.id) throw new DOMException('尚未发送。','AbortError');
+          if (!session.enabled || !queue.wanted(session.id, request.jobId ?? '') || sessions.get(tabId!)?.id !== session.id) throw new DOMException('尚未发送。', 'AbortError');
           try {
-            const results = await translate(config,{...input,items},signal,recorder('translation', pair, tabId, session.documentId), deliver,
-              ()=>sessions.get(tabId!)?.id === session.id && session.enabled && !blocked && queue.wanted(session.id, request.jobId ?? ''));
+            const results = await translate(config, { ...input, items }, signal, recorder('translation', pair, tabId, session.documentId), deliver,
+              () => sessions.get(tabId!)?.id === session.id && session.enabled && !blocked && queue.wanted(session.id, request.jobId ?? ''));
             if (serviceIdentity(config) === service) void memo.put(results.flatMap(result => result.text !== undefined ? [[hashes.get(result.id)!, result.text] as [string, string]] : [])).catch(() => {});
-            return [...hits,...results];
+            return [...hits, ...results];
           } catch (error) {
             if (error instanceof ApiError && error.policy !== 'manual') {
               blocked = error.policy; queue.pause();
-              for (const [id,value] of sessions) { queue.cancel(value.id,false); void control(id, { action: 'pause', error: error.message }, value.documentId).catch(()=>{}); }
+              for (const [id, value] of sessions) { queue.cancel(value.id, false); void control(id, { action: 'pause', error: error.message }, value.documentId).catch(() => {}); }
             }
             throw error;
           }
@@ -348,7 +460,7 @@ export default defineBackground(() => {
         const state = request.state;
         const badge = state.failed ? '!' : state.pending ? '…' : state.enabled && state.completed ? '文' : '';
         void browser.action.setBadgeText({ tabId, text: badge }).catch(() => {});
-        void browser.action.setBadgeBackgroundColor({ tabId, color: '#3346c9' }).catch(() => {});
+        void browser.action.setBadgeBackgroundColor({ tabId, color: state.failed ? '#b91c1c' : '#18181b' }).catch(() => {});
         void browser.runtime.sendMessage({ type: 'pagelet-ui-state', tabId, state }).catch(() => {});
         return null;
       }
@@ -357,8 +469,21 @@ export default defineBackground(() => {
     run().then(data => sendResponse({ ok: true, data, version: BUILD_VERSION }), error => sendResponse({ ok: false, error: error instanceof Error ? error.message : '操作失败，请重试。', unsent: error instanceof DOMException && error.message === '尚未发送。', version: BUILD_VERSION }));
     return true;
   });
+  browser.alarms?.onAlarm.addListener(alarm => {
+    if (alarm.name !== UPDATE_ALARM) return;
+    void ready.then(async () => {
+      const config = await settings();
+      if (!config.autoCheckUpdate) return;
+      await runUpdateCheck(false);
+    }).catch(() => {});
+  });
   browser.commands.onCommand.addListener(command => {
-    if (command === 'toggle-translation') void toggle().catch(async () => { await browser.action.openPopup().catch(() => {}); });
+    if (command !== 'toggle-translation') return;
+    void toggle().catch(async error => {
+      if (error instanceof ConfigNeededError) {
+        await browser.action.openPopup().catch(() => {});
+      }
+    });
   });
   browser.tabs.onRemoved.addListener(tabId => {
     navigation.close(tabId);
@@ -374,8 +499,6 @@ export default defineBackground(() => {
       if (!previous) return;
       const frame = await browser.webNavigation.getFrame({ tabId: details.tabId, frameId: 0 }).catch(() => null);
       if (!current()) return;
-      // Actual frame identity takes precedence over an event queued while the
-      // worker starts; history events may refer to a document already replaced.
       const documentId = frame?.documentId ?? details.documentId;
       if (!documentId) return;
       const target = { documentId, url: frame?.url ?? details.url };

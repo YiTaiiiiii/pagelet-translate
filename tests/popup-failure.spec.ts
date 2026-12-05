@@ -5,14 +5,14 @@ const { version } = JSON.parse(await readFile(new URL('../package.json', import.
 
 for (const theme of ['light', 'dark'] as const) {
   for (const paused of [false, true]) {
-    test(`300px弹窗${theme}主题${paused ? '暂停' : '失败'}控件分行且操作有效`, async ({ page }) => {
-      await page.setViewportSize({ width: 300, height: 460 });
+    test(`320px弹窗${theme}主题${paused ? '暂停' : '失败'}控件分行且操作有效`, async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 500 });
       const external: string[] = [];
       page.on('request', request => { if (!request.url().startsWith('http://127.0.0.1:5197/')) external.push(request.url()); });
       await page.addInitScript(({ version, theme, paused }) => {
         document.addEventListener('DOMContentLoaded', () => { document.documentElement.dataset.theme = theme; });
         let state = { enabled: true, completed: 11, pending: 0, failed: 2, error: '', scope: 'main', paused };
-        const settings = { endpoint: 'http://127.0.0.1', apiKey: 'example-key-not-a-real-key', sourceLanguage: 'auto', targetLanguage: 'zh-CN', mode: 'bilingual', testedAt: '2026-10-12T00:00:00.000Z' };
+        const settings = { endpoint: 'http://127.0.0.1', apiKey: 'example-key-not-a-real-key', model: 'deepseek-chat', sourceLanguage: 'auto', targetLanguage: 'zh-CN', mode: 'bilingual', testedAt: '2026-10-12T00:00:00.000Z' };
         Object.assign(window, { popupCalls: [] });
         const chromeMock = {
           runtime: {
@@ -21,6 +21,8 @@ for (const theme of ['light', 'dark'] as const) {
               (window as unknown as { popupCalls: object[] }).popupCalls.push(message);
               if (message.type === 'save-scope') state = { ...state, scope: message.scope! };
               if (message.type === 'pagelet-retry') state = { ...state, completed: 13, failed: 0, paused: false };
+              if (message.type === 'get-auto-site') return { ok: true, version, data: { site: 'https://x.com', enabled: false } };
+              if (message.type === 'get-update-state') return { ok: true, version, data: { currentVersion: version, latestVersion: null, hasUpdate: false, releaseUrl: 'https://github.com/YiTaiiiiii/pagelet-translate/releases', downloadUrl: null, notes: '', publishedAt: null, checkedAt: null, dismissedVersion: null } };
               return { ok: true, version, data: message.type === 'get-settings' ? settings : message.type === 'get-usage' ? [] : state };
             },
             openOptionsPage() {}, reload() {},
@@ -43,12 +45,11 @@ for (const theme of ['light', 'dark'] as const) {
       const labelBox = (await label.boundingBox())!;
       const retryBox = (await retry.boundingBox())!;
       const panelBox = (await panel.boundingBox())!;
-      expect(panelBox.width).toBe(300);
+      expect(panelBox.width).toBe(320);
       expect(labelBox.y).toBeGreaterThanOrEqual(statusBox.y + statusBox.height + 7);
       expect(retryBox.y).toBeGreaterThanOrEqual(labelBox.y + labelBox.height + 7);
-      expect(retryBox.width).toBe(276);
-      expect(retryBox.x + retryBox.width).toBeLessThanOrEqual(300);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(300);
+      expect(retryBox.x + retryBox.width).toBeLessThanOrEqual(320);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
       await label.click();
       await expect(scope).toBeChecked();
       await retry.click();

@@ -9,11 +9,20 @@ for (const theme of ['light', 'dark'] as const) {
     await page.addInitScript(({ version, theme }) => {
       document.addEventListener('DOMContentLoaded', () => { document.documentElement.dataset.theme = theme; });
       // Older saves reach the page with the default provider filled in; the address decides.
-      const settings = { provider: 'deepseek', format: 'openai', endpoint: 'https://api.siliconflow.cn/v1', apiKey: 'example-key-not-a-real-key', model: 'deepseek-flash', thinking: 'off', sourceLanguage: 'auto', targetLanguage: 'zh-CN', mode: 'bilingual', testedAt: null };
+      const settings = { provider: 'deepseek', format: 'openai', endpoint: 'https://api.siliconflow.cn/v1', apiKey: 'example-key-not-a-real-key', model: 'deepseek-ai/DeepSeek-V4-Flash', thinking: 'off', sourceLanguage: 'auto', targetLanguage: 'zh-CN', mode: 'bilingual', testedAt: null };
       const chromeMock = {
-        runtime: { onMessage: { addListener() {}, removeListener() {} }, async sendMessage() { return { ok: true, version, data: settings }; }, reload() {} },
+        runtime: {
+          onMessage: { addListener() {}, removeListener() {} },
+          async sendMessage(msg: { type: string }) {
+            if (msg.type === 'get-auto-sites') return { ok: true, version, data: ['https://github.com'] };
+            if (msg.type === 'get-update-state') return { ok: true, version, data: { currentVersion: version, latestVersion: '0.2.0', hasUpdate: true, releaseUrl: 'https://github.com/YiTaiiiiii/pagelet-translate/releases/tag/v0.2.0', downloadUrl: 'https://github.com/YiTaiiiiii/pagelet-translate/releases/download/v0.2.0/pagelet-0.2.0-chrome.zip', notes: 'New multi-profile UI and update checker.', publishedAt: '2026-12-05T00:00:00Z', checkedAt: '2026-12-05T02:00:00Z', dismissedVersion: null } };
+            return { ok: true, version, data: settings };
+          },
+          reload() {},
+        },
         commands: { async getAll() { return [{ name: 'toggle-translation', shortcut: 'Alt+T' }]; } },
         tabs: { create() {} },
+        storage: { onChanged: { addListener() {}, removeListener() {} } },
       };
       Object.assign(window, { chrome: chromeMock });
     }, { version, theme });

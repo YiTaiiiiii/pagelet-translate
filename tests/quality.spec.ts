@@ -1,7 +1,9 @@
 import { test, expect } from '@playwright/test';
 import { completedEntries, dropForeignTags, messagesFor, translate } from '../core/translate';
 import { cacheKey, hasAllInlineTags, inlineShape, parseInline, reconcileInline, serviceIdentity, type BatchInput } from '../shared/engine';
-import { DEFAULT_SETTINGS, normalizeEndpoint, THINKING_LEVELS, type Settings } from '../shared/settings';
+import { DEFAULT_SETTINGS, hydrateSettings, normalizeEndpoint, parseSettings, THINKING_LEVELS, type Settings } from '../shared/settings';
+import { compareVersions } from '../shared/update';
+import { checkForUpdate } from '../core/update';
 import { requestUsage, type RequestUsage } from '../shared/usage';
 import { RequestQueue } from '../core/queue';
 import { ApiError, complete, requestFor, testConnection, LIMITS } from '../core/connection';
@@ -55,11 +57,11 @@ test('请求前缀跨批次一致；一次修复只包括异常条目',async()=>
     expect(next.slice(0,2)).toEqual(calls[0].messages.slice(0,2));
   } finally {globalThis.fetch=original;}
 });
-test('关闭思考时发送 thinking disabled；只因长度截断的空正文只算本批失败，不暂停全部',async()=> {
+test('DeepSeek 关闭思考时发送 thinking disabled；只因长度截断的空正文只算本批失败，不暂停全部',async()=> {
   const original=fetch;const calls:any[]=[];
   try {
     globalThis.fetch=async(_,init)=>{calls.push(JSON.parse(String(init!.body)));return new Response('data: '+JSON.stringify({choices:[{delta:{},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:2048}})+'\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});};
-    const error=await complete({...DEFAULT_SETTINGS,endpoint:'https://gateway.example.com/v1'},[{role:'user',content:'x'}]).catch(e=>e);
+    const error=await complete({...DEFAULT_SETTINGS},[{role:'user',content:'x'}]).catch(e=>e);
     expect(calls[0].thinking).toEqual({type:'disabled'});
     expect(error).toBeInstanceOf(ApiError);expect(error.policy).toBe('manual');expect(error.message).toContain('长度');
   } finally {globalThis.fetch=original;}
@@ -187,20 +189,69 @@ test('思考强度按格式映射，默认不发送字段；输出上限和超�
   expect(off('dashscope','https://dashscope.aliyuncs.com/compatible-mode/v1')).toMatchObject({enable_thinking:false,max_tokens:2048});
   expect(off('openrouter','https://openrouter.ai/api/v1')).toMatchObject({reasoning:{effort:'none'}});
   for (const [provider,endpoint] of [['gemini','https://generativelanguage.googleapis.com/v1beta/openai'],['kimi','https://api.moonshot.cn/v1']]) { const body=off(provider!,endpoint!); expect(body).not.toHaveProperty('thinking');expect(body).not.toHaveProperty('reasoning_effort'); }
-  expect(off('deepseek','https://gateway.example.com/v1')).toMatchObject({thinking:{type:'disabled'},max_tokens:2048});
-  expect(off('openai','https://gateway.example.com/v1')).toMatchObject({thinking:{type:'disabled'},max_tokens:2048});
+  expect(off('deepseek','https://gateway.example.com/v1')).not.toHaveProperty('thinking');
+  expect(off('openai','https://gateway.example.com/v1')).not.toHaveProperty('thinking');
+  expect(off('deepseek','https://api.deepseek.com')).toMatchObject({thinking:{type:'disabled'},max_tokens:2048});
+  expect(off('zhipu','https://open.bigmodel.cn/api/paas/v4')).toMatchObject({thinking:{type:'disabled'},max_tokens:2048});
   expect(THINKING_LEVELS.map(level=>LIMITS[level].totalMs)).toEqual([90_000,45_000,90_000,150_000,240_000]);
   expect(requestFor(CLAUDE,messages).headers).toEqual({'content-type':'application/json','x-api-key':CLAUDE.apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'});
   expect(['https://api.example.com','https://api.example.com/v1','https://api.example.com/anthropic'].map(endpoint=>requestFor({...CLAUDE,endpoint},messages).url))
     .toEqual(['https://api.example.com/v1/messages','https://api.example.com/v1/messages','https://api.example.com/anthropic/v1/messages']);
   expect(requestFor({...DEFAULT_SETTINGS,endpoint:'https://gateway.example.com/v1'},messages).url).toBe('https://gateway.example.com/v1/chat/completions');
 });
-test('粘贴完整请求路径时按格式给出提示',()=> {
+test('粘贴完整请求路径自动规范化，错格式和公网明文 HTTP 拦截，局域网放行',()=> {
   expect(normalizeEndpoint('https://api.example.com/anthropic/','anthropic')).toBe('https://api.example.com/anthropic');
-  expect(()=>normalizeEndpoint('https://api.example.com/v1/messages','anthropic')).toThrow('不需要添加 /v1/messages');
+  expect(normalizeEndpoint('https://api.example.com/v1/messages','anthropic')).toBe('https://api.example.com');
+  expect(normalizeEndpoint('https://api.example.com/v1/chat/completions','openai')).toBe('https://api.example.com/v1');
   expect(()=>normalizeEndpoint('https://api.example.com/v1/messages','openai')).toThrow('Anthropic 格式的完整地址');
   expect(()=>normalizeEndpoint('https://api.example.com/v1/chat/completions','anthropic')).toThrow('OpenAI 格式的完整地址');
-  expect(()=>normalizeEndpoint('https://api.example.com/v1/chat/completions')).toThrow('不需要添加 /chat/completions');
+  expect(normalizeEndpoint('http://192.168.1.10:11434/v1','openai')).toBe('http://192.168.1.10:11434/v1');
+  expect(normalizeEndpoint('http://ollama.local:11434/v1','openai')).toBe('http://ollama.local:11434/v1');
+  expect(()=>normalizeEndpoint('http://example.com/v1','openai')).toThrow('HTTPS');
+  const migrated = hydrateSettings({ endpoint: 'https://openrouter.ai/api/v1', apiKey: 'k', model: 'm', mode: 'translated' });
+  expect(migrated.profiles).toHaveLength(1);
+  expect(migrated.activeProfileId).toBe(migrated.profiles[0]!.id);
+  expect(migrated.endpoint).toBe('https://openrouter.ai/api/v1');
+  expect(migrated.mode).toBe('translated');
+  // Local/LAN HTTP allows empty API key; incomplete inactive drafts do not block saving active profile.
+  const withDraft = parseSettings({
+    ...DEFAULT_SETTINGS,
+    activeProfileId: 'local',
+    profiles: [
+      { id: 'local', name: 'Ollama', provider: 'ollama', format: 'openai', endpoint: 'http://localhost:11434/v1', apiKey: '', model: 'qwen3', thinking: 'default', testedAt: null },
+      { id: 'draft', name: '未完成草稿', provider: 'custom', format: 'openai', endpoint: '', apiKey: '', model: '', thinking: 'default', testedAt: null },
+    ],
+  });
+  expect(withDraft.apiKey).toBe('');
+  expect(withDraft.profiles).toHaveLength(2);
+});
+test('GitHub Release 版本比较与更新检查：发现新版本、提取 zip 链接并拒绝非 GitHub 地址',async()=> {
+  expect(compareVersions('v0.1.10', '0.1.2')).toBe(1);
+  expect(compareVersions('0.1.2', '0.1.2')).toBe(0);
+  expect(compareVersions('0.2.0', '0.2.0-beta.1')).toBe(1);
+  const info = await withFetch(
+    () => new Response(JSON.stringify({
+      tag_name: 'v0.2.0',
+      html_url: 'https://github.com/YiTaiiiiii/pagelet-translate/releases/tag/v0.2.0',
+      body: 'Improved settings and multi-profile support.',
+      published_at: '2026-12-05T00:00:00Z',
+      assets: [{ name: 'pagelet-0.2.0-chrome.zip', browser_download_url: 'https://github.com/YiTaiiiiii/pagelet-translate/releases/download/v0.2.0/pagelet-0.2.0-chrome.zip' }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    () => checkForUpdate('0.1.2'),
+  );
+  expect(info.hasUpdate).toBe(true);
+  expect(info.latestVersion).toBe('0.2.0');
+  expect(info.downloadUrl).toContain('pagelet-0.2.0-chrome.zip');
+  const unsafe = await withFetch(
+    () => new Response(JSON.stringify({
+      tag_name: 'v0.2.0',
+      html_url: 'https://evil.example/release',
+      assets: [{ name: 'pagelet-0.2.0-chrome.zip', browser_download_url: 'https://evil.example/evil.zip' }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    () => checkForUpdate('0.1.2'),
+  );
+  expect(unsafe.releaseUrl).toBe('https://github.com/YiTaiiiiii/pagelet-translate/releases');
+  expect(unsafe.downloadUrl).toBeNull();
 });
 test('Anthropic 事件流：只收正文，思考与 ping 不进译文；代码围栏可解析；用量含缓存读写',async()=> {
   const records: RequestUsage[]=[], calls: {url:string;body:any}[]=[];

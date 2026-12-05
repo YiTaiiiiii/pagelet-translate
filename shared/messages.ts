@@ -1,10 +1,10 @@
 import type { BatchInput, PageUsage, Scope, SegmentResult } from './engine';
 import { parseBatch } from './engine';
 import { LANGUAGES, type LanguagePair } from './languages';
-import type { DisplayMode, Reply } from './settings';
+import type { ApiFormat, DisplayMode, Reply } from './settings';
 import type { PageState } from './translation';
 
-export interface PageStartOptions extends LanguagePair { mode: DisplayMode; endpoint: string }
+export interface PageStartOptions extends LanguagePair { mode: DisplayMode; endpoint: string; showProgress?: boolean }
 interface PageEnvelope { version: string; sessionId: string }
 export type PageRequest =
   | (PageEnvelope & { type: 'pagelet-plan'; jobs: { id: string; priority: number }[] })
@@ -12,19 +12,24 @@ export type PageRequest =
   | (PageEnvelope & { type: 'pagelet-stop' })
   | (PageEnvelope & { type: 'pagelet-state'; state: PageState });
 export type UiRequest =
-  | { type: 'get-settings' | 'get-usage' | 'pagelet-retry' | 'pagelet-toggle' | 'pagelet-get-state' }
+  | { type: 'get-settings' | 'get-usage' | 'pagelet-retry' | 'pagelet-toggle' | 'pagelet-get-state' | 'get-auto-site' | 'get-auto-sites' | 'get-update-state' | 'check-update' }
   | { type: 'save-settings' | 'test-connection'; settings: unknown }
+  | { type: 'save-preferences'; patch: unknown }
+  | { type: 'select-profile'; profileId: string }
+  | { type: 'fetch-models'; profile: { format: ApiFormat; endpoint: string; apiKey: string } }
   | { type: 'save-languages'; languages: unknown }
   | { type: 'save-mode'; mode: DisplayMode }
   | { type: 'save-scope'; scope: Scope }
-  | { type: 'get-auto-site' }
-  | { type: 'save-auto-site'; enabled: boolean };
+  | { type: 'save-auto-site'; enabled: boolean }
+  | { type: 'add-auto-site' | 'remove-auto-site'; site: string }
+  | { type: 'dismiss-update'; version: string };
 export type BackgroundRequest = PageRequest | UiRequest;
 export type PageControlCommand = (
   | { action: 'status' | 'stop' | 'reset' | 'retry' | 'route' }
   | ({ action: 'start'; sessionId: string } & PageStartOptions)
   | { action: 'mode'; mode: DisplayMode }
   | { action: 'scope'; scope: Scope }
+  | { action: 'progress'; show: boolean }
   | { action: 'pause'; error: string }
   | { action: 'usage'; usage: PageUsage }
 );
@@ -39,6 +44,7 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 function mode(value: unknown): value is DisplayMode { return value === 'bilingual' || value === 'translated'; }
 function scope(value: unknown): value is Scope { return value === 'main' || value === 'all'; }
+function format(value: unknown): value is ApiFormat { return value === 'openai' || value === 'anthropic'; }
 function pair(value: Record<string, unknown>) {
   return typeof value.sourceLanguage === 'string' && (value.sourceLanguage === 'auto' || Object.hasOwn(LANGUAGES, value.sourceLanguage)) && typeof value.targetLanguage === 'string' && Object.hasOwn(LANGUAGES, value.targetLanguage);
 }
@@ -48,13 +54,17 @@ export function isPageState(value: unknown): value is PageState {
 export function isBackgroundRequest(value: unknown): value is BackgroundRequest {
   if (!object(value)) return false;
   switch (value.type) {
-    case 'get-settings': case 'get-usage': case 'pagelet-retry': case 'pagelet-toggle': case 'pagelet-get-state': return true;
+    case 'get-settings': case 'get-usage': case 'pagelet-retry': case 'pagelet-toggle': case 'pagelet-get-state': case 'get-auto-site': case 'get-auto-sites': case 'get-update-state': case 'check-update': return true;
     case 'save-settings': case 'test-connection': return 'settings' in value;
+    case 'save-preferences': return object(value.patch);
+    case 'select-profile': return typeof value.profileId === 'string' && value.profileId.length > 0;
+    case 'fetch-models': return object(value.profile) && format(value.profile.format) && typeof value.profile.endpoint === 'string' && typeof value.profile.apiKey === 'string';
     case 'save-languages': return 'languages' in value;
     case 'save-mode': return mode(value.mode);
     case 'save-scope': return scope(value.scope);
-    case 'get-auto-site': return true;
     case 'save-auto-site': return typeof value.enabled === 'boolean';
+    case 'add-auto-site': case 'remove-auto-site': return typeof value.site === 'string' && value.site.length > 0;
+    case 'dismiss-update': return typeof value.version === 'string' && value.version.length > 0;
   }
   if (typeof value.sessionId !== 'string' || typeof value.version !== 'string') return false;
   switch (value.type) {
@@ -78,6 +88,7 @@ export function isPageMessage(value: unknown): value is PageMessage {
     case 'start': return typeof value.sessionId === 'string' && typeof value.endpoint === 'string' && mode(value.mode) && pair(value);
     case 'mode': return mode(value.mode);
     case 'scope': return scope(value.scope);
+    case 'progress': return typeof value.show === 'boolean';
     case 'pause': return typeof value.error === 'string';
     case 'usage': {
       const usage = value.usage;

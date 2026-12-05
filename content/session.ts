@@ -5,8 +5,6 @@ import { DEFAULT_LANGUAGES, languageCode, parseLanguages, type LanguagePair } fr
 import { BUILD_VERSION, RELOAD_EXTENSION } from '../shared/runtime';
 import { composedParent, extract, openRoots, pageRoots, readingContext, visible, type Source } from './extract';
 import { current, render, restore, retain, boundaryNodes, boundaryCurrent, setHint, type HintKind, type View } from './render';
-import { OriginalPeek, type PeekTarget } from './peek';
-import { ParagraphBar, type BarAction, type BarTarget } from './actions';
 import { PageProgress } from './progress';
 import { ReadingWindow } from './planner';
 import { ResultCache, isSourceExtension, type Entry, type RecentIdentity } from './cache';
@@ -87,12 +85,7 @@ export class PageTranslation {
       this.schedule();
     }
   }
-  private peek = new OriginalPeek(target => this.peekTarget(target));
-  private bar = new ParagraphBar(target => this.barTarget(target), (key, action) => this.paragraphAction(key, action));
   private progress = new PageProgress(() => this.retry());
-  // Paragraphs the reader switched back to the original, and ones to translate again.
-  private originals = new Set<string>();
-  private fresh = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private applying: ReturnType<typeof setTimeout> | undefined;
   private firstBatch = true;
@@ -151,6 +144,7 @@ export class PageTranslation {
     this.pair = next;
     this.mode = input.mode;
     this.service = input.endpoint;
+    this.progress.setEnabled(input.showProgress ?? true);
     this.dirty = true;
     this.published = ''; this.acknowledged = '';
     this.window.scroll(scrollY, performance.now());
@@ -160,8 +154,6 @@ export class PageTranslation {
   }
   stop() {
     this.state.enabled = false;
-    this.peek.hide(); this.bar.hide();
-    this.originals.clear(); this.fresh.clear();
     clearTimeout(this.timer);
     clearTimeout(this.settled);
     clearTimeout(this.applying); this.applying = undefined;
@@ -186,9 +178,11 @@ export class PageTranslation {
   }
   setMode(mode: DisplayMode) {
     this.mode = mode;
-    this.peek.hide(); this.bar.hide();
     for (const p of this.paragraphs) if (p.provisional && p.lastOutput) retain(p, p.lastOutput, mode, this.pair.targetLanguage);
     this.apply();
+  }
+  setProgress(show: boolean) {
+    this.progress.setEnabled(show);
   }
   setScope(scope: Scope) {
     this.observer.disconnect(); this.paragraphs.forEach(restore); this.paragraphs = []; this.dirty = true; this.scope = scope; this.state.scope = scope;
@@ -236,10 +230,6 @@ export class PageTranslation {
     for (const p of this.paragraphs) {
       const entry = this.results.get(p.key);
       if (!this.state.enabled || !current(p) || !this.readable(p)) { if (p.hint) { mark(); setHint(p, null); } continue; }
-      if (this.originals.has(p.key)) {
-        if (p.output || p.marker || p.hint) { mark(); restore(p); changed.add(p.source.parent); }
-        continue;
-      }
       if (!boundaryCurrent(p)) {
         if (p.hint) { mark(); setHint(p, null); }
         this.dirty = true;
@@ -350,41 +340,6 @@ export class PageTranslation {
     change();
     this.observe();
     if (records.length) this.mutated(records);
-  }
-  private paragraphAction(key: string, action: BarAction) {
-    if (!this.state.enabled) return;
-    if (action === 'original') {
-      if (!this.originals.delete(key)) this.originals.add(key);
-    } else {
-      const entry = this.results.get(key);
-      if (!entry || entry.state !== 'done') return;
-      // Keep the current translation on screen until the new one replaces it.
-      for (const p of this.paragraphs) if (p.key === key && (p.output?.isConnected || p.marker?.isConnected)) p.provisional = true;
-      entry.state = 'waiting'; delete entry.text; delete entry.error; delete entry.kept;
-      this.fresh.add(key);
-    }
-    this.apply();
-    this.schedule(0);
-  }
-  private barTarget(target: Element): BarTarget | null {
-    if (!this.state.enabled || target.closest('[data-pagelet-hint]')) return null;
-    const hits = this.paragraphs.filter(p => (p.output?.contains(target) || p.source.parent.contains(target)) && (p.output?.isConnected || p.marker?.isConnected || this.originals.has(p.key) || this.results.get(p.key)?.kept) && this.readable(p));
-    if (!hits.length) return null;
-    const anchor = hits.reduce((a, b) => a.source.parent.contains(b.source.parent) ? b : a).source.parent;
-    const same = hits.filter(p => p.source.parent === anchor || p.output?.contains(target));
-    const exact = same.find(p => p.output?.contains(target) || (p.marker?.isConnected ? p.nodes : p.source.nodes)?.some(node => node === target || node.contains(target)));
-    const p = exact ?? (same.length === 1 ? same[0] : undefined);
-    if (!p) return null;
-    return { key: p.key, anchor: p.source.parent, original: this.originals.has(p.key), kept: !!this.results.get(p.key)?.kept && !p.output?.isConnected && !p.marker?.isConnected };
-  }
-  private peekTarget(target: Element): PeekTarget | null {
-    if (!this.state.enabled || this.mode !== 'translated' || target.closest('[data-pagelet-hint]')) return null;
-    const hits = this.paragraphs.filter(p => p.marker?.isConnected && p.source.parent.contains(target));
-    if (!hits.length) return null;
-    const anchor = hits.reduce((a, b) => a.source.parent.contains(b.source.parent) ? b : a).source.parent;
-    const same = hits.filter(p => p.source.parent === anchor);
-    const exact = same.find(p => p.nodes?.some(node => node === target || node.contains(target)));
-    return { anchor, text: (exact ? [exact] : same).map(p => p.source.plain).join('\n\n') };
   }
   private bounds(source: Source) {
     const first = source.nodes[0], last = source.nodes.at(-1);
@@ -504,7 +459,7 @@ export class PageTranslation {
       // paragraphs already in the target language do not.
       const result = this.results.get(p.key);
       const same = result?.state === 'done' && result.text === p.source.text;
-      const rect = same || !this.readable(p) || this.originals.has(p.key) ? null : p.marker || p.output ? p.source.parent.getBoundingClientRect() : this.bounds(p.source);
+      const rect = same || !this.readable(p) ? null : p.marker || p.output ? p.source.parent.getBoundingClientRect() : this.bounds(p.source);
       return { p, rect, priority: rect ? this.window.priority(rect, innerHeight, now) : null };
     });
     const plan = planBatches(candidates, {
@@ -564,7 +519,6 @@ export class PageTranslation {
       if (!units.has(identity)) units.set(identity, 'u' + units.size);
       return { id, text:p.source.text, supplement:p.supplement, ...(p.kind === 'feed' ? { unit: units.get(identity)! } : {}) };
     }) };
-    if (paragraphs.filter(p => this.fresh.delete(p.key)).length) input.fresh = true;
     this.jobs.set(jobId, { sessionId: this.id, entries, keys: paragraphs.map(p => p.key), input, sent: false });
   }
   private dispatch(jobId: string, job: Job) {
