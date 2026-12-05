@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-05
 
 - Removed intrusive hover overlays (per-paragraph action bar and original-text peek card) from web pages. The corner progress pill now adapts to the page's own light/dark background and can be toggled off in settings.
 - Stopped `Alt+T` from unexpectedly popping open the toolbar panel on restricted pages or transient errors; it now opens automatically only when API setup or host permission is required.
