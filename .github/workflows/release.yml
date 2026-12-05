@@ -60,11 +60,13 @@ jobs:
 
       # Chrome's own packer (the Playwright Chromium installed above) writes
       # CRX3 and is the reference implementation; the key never leaves the
-      # runner's temp directory and no extra package handles it.
+      # runner's temp directory and no extra package handles it. We also inject
+      # update_url into the CRX copy and emit updates.xml for CRX auto-updates.
       - name: Pack CRX
         id: crx
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
           CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
         run: |
           if [ -z "$CRX_PRIVATE_KEY" ]; then
@@ -76,6 +78,20 @@ jobs:
           (umask 077 && printf '%s\n' "$CRX_PRIVATE_KEY" > "$key")
           rm -rf "$RUNNER_TEMP/pagelet" "$RUNNER_TEMP/pagelet.crx"
           cp -R .output/chrome-mv3 "$RUNNER_TEMP/pagelet"
+          appid=$(node -e "
+            const { createPublicKey, createHash } = require('node:crypto');
+            const { readFileSync } = require('node:fs');
+            const der = createPublicKey(readFileSync(process.argv[1])).export({ type: 'spki', format: 'der' });
+            const hex = createHash('sha256').update(der).digest('hex').slice(0, 32);
+            console.log([...hex].map(c => String.fromCharCode(97 + parseInt(c, 16))).join(''));
+          " "$key")
+          node -e "
+            const { readFileSync, writeFileSync } = require('node:fs');
+            const p = process.argv[1];
+            const m = JSON.parse(readFileSync(p, 'utf8'));
+            m.update_url = 'https://github.com/' + process.argv[2] + '/releases/latest/download/updates.xml';
+            writeFileSync(p, JSON.stringify(m, null, 2));
+          " "$RUNNER_TEMP/pagelet/manifest.json" "$REPO"
           chrome=$(node -e "import('@playwright/test').then(m => console.log(m.chromium.executablePath()))")
           xvfb-run -a "$chrome" --headless=new --no-sandbox --no-first-run \
             --user-data-dir="$RUNNER_TEMP/pack-profile" \
@@ -85,7 +101,23 @@ jobs:
           # A CRX3 file starts with "Cr24" and format version 3.
           test "$(head -c 4 "$crx")" = "Cr24"
           test "$(od -An -tu4 -j4 -N4 "$crx" | tr -d ' ')" = "3"
+          xml=".output/updates.xml"
+          node -e "
+            const { writeFileSync } = require('node:fs');
+            const [xmlPath, appid, repo, version] = process.argv.slice(1);
+            const content = [
+              \"<?xml version='1.0' encoding='UTF-8'?>\",
+              \"<gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>\",
+              \"  <app appid='\" + appid + \"'>\",
+              \"    <updatecheck codebase='https://github.com/\" + repo + \"/releases/download/v\" + version + \"/pagelet-\" + version + \"-chrome.crx' version='\" + version + \"' />\",
+              \"  </app>\",
+              \"</gupdate>\",
+              ''
+            ].join('\n');
+            writeFileSync(xmlPath, content);
+          " "$xml" "$appid" "$REPO" "$VERSION"
           echo "path=$crx" >> "$GITHUB_OUTPUT"
+          echo "xml=$xml" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         env:
@@ -93,6 +125,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           ZIP: ${{ steps.zip.outputs.path }}
           CRX: ${{ steps.crx.outputs.path }}
+          XML: ${{ steps.crx.outputs.xml }}
         run: |
           # Notes: this version's section of CHANGELOG.md, if any.
           awk -v v="$VERSION" '
@@ -103,4 +136,5 @@ jobs:
           if [ -s "$RUNNER_TEMP/notes.md" ]; then notes=(--notes-file "$RUNNER_TEMP/notes.md"); else notes=(--generate-notes); fi
           files=("$ZIP")
           if [ -n "$CRX" ]; then files+=("$CRX"); fi
+          if [ -n "$XML" ]; then files+=("$XML"); fi
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Pagelet $VERSION" "${notes[@]}"
