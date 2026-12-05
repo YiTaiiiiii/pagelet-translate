@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Removed intrusive hover overlays (per-paragraph action bar and original-text peek card) from web pages. The corner progress pill now adapts to the page's own light/dark background and can be toggled off in settings.
+- Stopped `Alt+T` from unexpectedly popping open the toolbar panel on restricted pages or transient errors; it now opens automatically only when API setup or host permission is required.
+- Added multi-profile service configuration so you can save and switch between multiple providers, gateways, or local models without losing API keys.
+- Reworked settings and popup with a restrained neutral monochrome visual style and matching monochrome extension icon, always-visible API endpoint with live request URL preview, automatic path cleanup, LAN HTTP support (optional API key for local/LAN servers), optional `/models` fetching, safer thinking defaults for custom endpoints, in-place host permission on user click when testing or starting translation, and centralized auto-translate site management.
+- Added GitHub Releases update checking (manual check + optional daily background check with non-intrusive badge and release download links) and `updates.xml` generation for CRX auto-updates in the release workflow.
+
 ## 0.1.2 - 2026-11-08
 
 - X long-form articles are translated: the title and body paragraphs, not just regular posts.
