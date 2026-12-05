@@ -55,8 +55,11 @@ function cloneInline(original: Element) {
   if (original instanceof HTMLAnchorElement) {
     if (/^(https?:|mailto:)/.test(original.href)) clone.setAttribute('href', original.href);
     clone.setAttribute('rel','noopener noreferrer');
+    // The translation sits in a softer colour; a link keeps the page's own
+    // colour and underline so it reads as the same link.
     clone.style.color = style.color;
     clone.style.textDecoration = style.textDecoration;
+    clone.style.textUnderlineOffset = style.textUnderlineOffset;
   }
   const weight = Number(style.fontWeight) || (style.fontWeight === 'bold' || style.fontWeight === 'bolder' ? 700 : 400);
   const parentWeight = parent ? (Number(parent.fontWeight) || 400) : 400;
@@ -78,6 +81,7 @@ function cloneInline(original: Element) {
     clone.style.verticalAlign = style.verticalAlign;
     clone.style.lineHeight = style.lineHeight;
   }
+  if (parent && style.fontFamily !== parent.fontFamily) clone.style.fontFamily = style.fontFamily;
   clone.style.fontSynthesis = 'weight style';
   return clone;
 }
@@ -159,7 +163,9 @@ function fadeIn(view: View, mode: DisplayMode) {
   const target = mode === 'bilingual' ? view.output : sole(view, view.nodes ?? []) ? parent : undefined;
   target?.animate?.([{ opacity: mode === 'bilingual' ? 0 : .3 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' });
 }
-export function render(view: View, translated: string, mode: DisplayMode, language: string) {
+// rich: bilingual output repeats the original links and emphasis; otherwise
+// it is plain text. Translation-only output always keeps the page's own nodes.
+export function render(view: View, translated: string, mode: DisplayMode, language: string, rich = true) {
   const visible = !!(view.output?.isConnected || view.marker?.isConnected);
   restore(view);
   if (!current(view)) return false;
@@ -169,10 +175,12 @@ export function render(view: View, translated: string, mode: DisplayMode, langua
       if (part.kind === 'k') {
         const kept = view.source.kept[part.id];
         if (kept === undefined) throw new Error('译文的保留内容编号不正确。');
+        if (mode !== 'translated' && !rich) return [document.createTextNode(part.children.filter((c): c is string => typeof c === 'string').join(''))];
         return [typeof kept === 'string' ? document.createTextNode(kept) : mode === 'translated' ? kept : cloneKept(kept)];
       }
       const original = view.source.inline[part.id];
       if (!original) throw new Error('译文的行内编号不正确。');
+      if (mode !== 'translated' && !rich) return build(part.children);
       const element = mode === 'translated' ? original : cloneInline(original);
       element.replaceChildren(...build(part.children)); return [element];
     });

@@ -12,6 +12,10 @@ export function siteOf(url: string | undefined): string | null {
   catch { return null; }
 }
 export function sitePattern(site: string) { return `${site}/*`; }
+// Bilingual translations repeat links and emphasis of the original (on by
+// default). Kept apart from Settings: switching it neither clears results nor
+// stops translating pages.
+export const RICH_TEXT_KEY = 'rich-text.v1';
 
 // Request format of the configured service. Both are spoken by many
 // providers beyond their originators (DeepSeek, Kimi, GLM, gateways).
@@ -391,6 +395,8 @@ export interface UiBridge {
   addAutoSite?(site: string): Promise<string[]>;
   removeAutoSite?(site: string): Promise<string[]>;
   watchPageState?(listener: (state: import('./translation').PageState) => void): () => void;
+  getRichText?(): Promise<boolean>;
+  saveRichText?(enabled: boolean): Promise<boolean>;
   getUpdateState?(): Promise<import('./update').UpdateState>;
   checkUpdate?(): Promise<import('./update').UpdateState>;
   dismissUpdate?(version: string): Promise<import('./update').UpdateState>;

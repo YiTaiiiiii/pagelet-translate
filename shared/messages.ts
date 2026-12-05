@@ -3,8 +3,9 @@ import { parseBatch } from './engine';
 import { LANGUAGES, type LanguagePair } from './languages';
 import type { ApiFormat, DisplayMode, Reply } from './settings';
 import type { PageState } from './translation';
+import { RELOAD_EXTENSION } from './runtime';
 
-export interface PageStartOptions extends LanguagePair { mode: DisplayMode; endpoint: string; showProgress?: boolean }
+export interface PageStartOptions extends LanguagePair { mode: DisplayMode; endpoint: string; showProgress?: boolean; rich?: boolean }
 interface PageEnvelope { version: string; sessionId: string }
 export type PageRequest =
   | (PageEnvelope & { type: 'pagelet-plan'; jobs: { id: string; priority: number }[] })
@@ -22,12 +23,15 @@ export type UiRequest =
   | { type: 'save-scope'; scope: Scope }
   | { type: 'save-auto-site'; enabled: boolean }
   | { type: 'add-auto-site' | 'remove-auto-site'; site: string }
+  | { type: 'get-rich-text' }
+  | { type: 'save-rich-text'; enabled: boolean }
   | { type: 'dismiss-update'; version: string };
 export type BackgroundRequest = PageRequest | UiRequest;
 export type PageControlCommand = (
   | { action: 'status' | 'stop' | 'reset' | 'retry' | 'route' }
   | ({ action: 'start'; sessionId: string } & PageStartOptions)
   | { action: 'mode'; mode: DisplayMode }
+  | { action: 'rich'; rich: boolean }
   | { action: 'scope'; scope: Scope }
   | { action: 'progress'; show: boolean }
   | { action: 'pause'; error: string }
@@ -37,7 +41,12 @@ export type PageControl = { type: 'pagelet-control'; version: string } & PageCon
 export type PageMessage = PageControl | { type: 'pagelet-result'; version: string; jobId: string; result: SegmentResult };
 export type MessageReply<T> = Reply<T> & { unsent?: boolean };
 export function sendPageRequest<T = null>(request: PageRequest): Promise<MessageReply<T>> {
-  return chrome.runtime.sendMessage(request);
+  // A page script left behind by a reloaded extension has no runtime any more;
+  // fail like a lost reply instead of throwing from a scroll handler.
+  try {
+    if (!chrome.runtime?.id) throw new Error(RELOAD_EXTENSION);
+    return chrome.runtime.sendMessage(request);
+  } catch { return Promise.reject(new Error(RELOAD_EXTENSION)); }
 }
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object';
@@ -64,6 +73,8 @@ export function isBackgroundRequest(value: unknown): value is BackgroundRequest 
     case 'save-scope': return scope(value.scope);
     case 'save-auto-site': return typeof value.enabled === 'boolean';
     case 'add-auto-site': case 'remove-auto-site': return typeof value.site === 'string' && value.site.length > 0;
+    case 'get-rich-text': return true;
+    case 'save-rich-text': return typeof value.enabled === 'boolean';
     case 'dismiss-update': return typeof value.version === 'string' && value.version.length > 0;
   }
   if (typeof value.sessionId !== 'string' || typeof value.version !== 'string') return false;
@@ -85,8 +96,9 @@ export function isPageMessage(value: unknown): value is PageMessage {
   if (value.type !== 'pagelet-control') return false;
   switch (value.action) {
     case 'status': case 'stop': case 'reset': case 'retry': case 'route': return true;
-    case 'start': return typeof value.sessionId === 'string' && typeof value.endpoint === 'string' && mode(value.mode) && pair(value);
+    case 'start': return typeof value.sessionId === 'string' && typeof value.endpoint === 'string' && mode(value.mode) && pair(value) && (value.rich === undefined || typeof value.rich === 'boolean');
     case 'mode': return mode(value.mode);
+    case 'rich': return typeof value.rich === 'boolean';
     case 'scope': return scope(value.scope);
     case 'progress': return typeof value.show === 'boolean';
     case 'pause': return typeof value.error === 'string';

@@ -34,6 +34,7 @@ export default defineUnlistedScript(() => {
         case 'stop': page.stop(); break;
         case 'reset': page.reset(); break;
         case 'mode': page.setMode(message.mode); break;
+        case 'rich': page.setRich(message.rich); break;
         case 'scope': page.setScope(message.scope); break;
         case 'progress': page.setProgress(message.show); break;
         case 'retry': page.retry(); break;

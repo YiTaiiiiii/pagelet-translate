@@ -908,6 +908,26 @@ test('双语译文分层：标题译文小一号，正文译文稍淡，中文�
   expect(look.lineHeight).toBeCloseTo(1.7, 1);
 });
 
+test('富文本译文默认开启，链接颜色同原文；关闭后双语译文为纯文本，切换只重排不发请求', async () => {
+  const reader = await readPage();
+  expect((await page.evaluate(() => chrome.runtime.sendMessage({ type: 'get-rich-text' }))).data).toBe(true);
+  await toggleReader();
+  const output = reader.locator('#rich [data-pagelet-output]');
+  await expect(output).toContainText('译：');
+  await expect(output.locator('a[href$="#guide"]')).toHaveText('guide');
+  const colors = await reader.evaluate(() => ['#original-link', '#rich [data-pagelet-output] a[href$="#guide"]'].map(selector => getComputedStyle(document.querySelector(selector)!).color));
+  expect(colors[1]).toBe(colors[0]);
+  const before = requests.length;
+  const off = await page.evaluate(() => chrome.runtime.sendMessage({ type: 'save-rich-text', enabled: false }));
+  expect(off.ok, off.error).toBe(true);
+  await expect(output.locator('a, strong, code')).toHaveCount(0);
+  await expect(output).toContainText('guide');
+  await expect(output).toContainText('npm install');
+  const on = await page.evaluate(() => chrome.runtime.sendMessage({ type: 'save-rich-text', enabled: true }));
+  expect(on.ok, on.error).toBe(true);
+  await expect(output.locator('a[href$="#guide"]')).toHaveText('guide');
+  expect(requests.length).toBe(before);
+});
 const sentTexts = () => requests.filter(r => (r.body.messages as unknown[] | undefined)?.length === 3).flatMap(r => JSON.parse((r.body.messages as { content: string }[])[2]!.content).items.map((item: { text: string }) => item.text) as string[]);
 
 test('中文含外文产品名本地跳过，模型原样返回不显示译文也不弹悬停条', async () => {

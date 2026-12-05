@@ -3,6 +3,7 @@ import { browser } from 'wxt/browser';
 import {
   STORAGE_KEY,
   AUTO_SITES_KEY,
+  RICH_TEXT_KEY,
   allowsEmptyKey,
   applyActiveProfile,
   hydrateSettings,
@@ -124,6 +125,9 @@ export default defineBackground(() => {
       await startTab({ id: details.tabId, url: frame.url }, undefined, current, { documentId: frame.documentId, url: frame.url }).catch(() => {});
     });
   }
+  async function richText() {
+    return (await browser.storage.local.get(RICH_TEXT_KEY))[RICH_TEXT_KEY] !== false;
+  }
   async function permitted(config: Pick<Settings, 'endpoint' | 'format'>) {
     if (!await browser.permissions.contains({ origins: [permissionOrigin(config.endpoint, config.format)] })) {
       throw new ConfigNeededError('尚未授予该模型服务的访问权限，请在面板或设置中允许后重试。');
@@ -210,6 +214,8 @@ export default defineBackground(() => {
     const engine = await control(tabId, { action: 'status' }, documentId).catch(() => null);
     check();
     if (engine?.version !== BUILD_VERSION) throw new Error(REFRESH_PAGE);
+    const rich = await richText();
+    check();
     const latestFrame = await browser.webNavigation.getFrame({ tabId, frameId: 0 });
     check();
     if (!latestFrame || latestFrame.documentId !== documentId || new URL(latestFrame.url).origin !== origin) throw new Error('页面正在切换，请稍后再试。');
@@ -229,7 +235,7 @@ export default defineBackground(() => {
     sessions.set(tabId, session);
     // Authorize content messages before start. Do not yield between installing
     // the session and sending start to this exact document.
-    const state = await control(tabId, { action: 'start', sessionId: session.id, mode: config.mode, endpoint: serviceIdentity(config), showProgress: config.showProgress, ...pair }, documentId);
+    const state = await control(tabId, { action: 'start', sessionId: session.id, mode: config.mode, endpoint: serviceIdentity(config), showProgress: config.showProgress, rich, ...pair }, documentId);
     check();
     await persist();
     check();
@@ -406,6 +412,13 @@ export default defineBackground(() => {
           return next;
         }
         if (request.type === 'pagelet-get-state') return getState((await activeTab(winId)).id!);
+        if (request.type === 'get-rich-text') return richText();
+        if (request.type === 'save-rich-text') {
+          await browser.storage.local.set({ [RICH_TEXT_KEY]: request.enabled });
+          // Pages already translated re-render their translations; no new requests.
+          for (const [id, session] of sessions) if (session.enabled) await control(id, { action: 'rich', rich: request.enabled }, session.documentId).catch(() => {});
+          return request.enabled;
+        }
       }
       const tabId = sender.tab?.id;
       const session = tabId !== undefined ? sessions.get(tabId) : undefined;

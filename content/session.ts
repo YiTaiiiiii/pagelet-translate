@@ -54,6 +54,9 @@ export class PageTranslation {
   private id = '';
   private pair: LanguagePair = DEFAULT_LANGUAGES;
   private mode: DisplayMode = 'bilingual';
+  private rich = true;
+  // Rich text was switched: render shown bilingual translations again.
+  private restyle = false;
   // Service identity from the start message: format, endpoint, model, thinking.
   private service = '';
   private scope: Scope = 'main';
@@ -143,6 +146,7 @@ export class PageTranslation {
     this.id = id;
     this.pair = next;
     this.mode = input.mode;
+    if (input.rich !== undefined && input.rich !== this.rich) { this.rich = input.rich; this.restyle = true; }
     this.service = input.endpoint;
     this.progress.setEnabled(input.showProgress ?? true);
     this.dirty = true;
@@ -183,6 +187,11 @@ export class PageTranslation {
   }
   setProgress(show: boolean) {
     this.progress.setEnabled(show);
+  }
+  setRich(rich: boolean) {
+    if (rich === this.rich) return;
+    this.rich = rich; this.restyle = true;
+    if (this.state.enabled) this.apply();
   }
   setScope(scope: Scope) {
     this.observer.disconnect(); this.paragraphs.forEach(restore); this.paragraphs = []; this.dirty = true; this.scope = scope; this.state.scope = scope;
@@ -238,10 +247,10 @@ export class PageTranslation {
       }
       if (entry?.state === 'done' && entry.text !== undefined && entry.text !== p.source.text) {
         const shown = this.mode === 'bilingual' ? p.output?.isConnected : p.marker?.isConnected;
-        if (!shown || p.provisional) {
+        if (!shown || p.provisional || (this.restyle && this.mode === 'bilingual')) {
           mark();
           try {
-            if (render(p, entry.text, this.mode, this.pair.targetLanguage)) {
+            if (render(p, entry.text, this.mode, this.pair.targetLanguage, this.rich)) {
               changed.add(p.source.parent);
               this.results.touch(p.key);
               if (p.lastOutput) this.results.rememberRecent(this.identity(p), p.source.plain, p.lastOutput);
@@ -261,6 +270,7 @@ export class PageTranslation {
       if (this.wantedHint(p) !== this.shownHint(p)) mark();
       this.hint(p);
     }
+    if (this.state.enabled) this.restyle = false;
     if (anchor) this.keepReading(anchor);
     for (const p of this.paragraphs) if (p.kind === 'feed' && changed.has(p.source.parent)) p.boundary = boundaryNodes(p.source.parent);
     this.trimCache();

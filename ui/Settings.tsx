@@ -68,10 +68,26 @@ export function Settings({ bridge }: { bridge: UiBridge }) {
   const [siteInput, setSiteInput] = useState('');
   const [siteError, setSiteError] = useState('');
   const [siteBusy, setSiteBusy] = useState(false);
+  const [rich, setRich] = useState(true);
+  const [richBusy, setRichBusy] = useState(false);
+  const [richError, setRichError] = useState('');
   const [update, setUpdate] = useState<UpdateState>(() => emptyUpdateState(BUILD_VERSION));
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateNote, setUpdateNote] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    bridge.getRichText?.().then(value => { if (active) setRich(value); }).catch(() => {});
+    return () => { active = false; };
+  }, [bridge]);
+
+  async function changeRich(enabled: boolean) {
+    if (!bridge.saveRichText) return;
+    setRichBusy(true); setRichError('');
+    try { setRich(await bridge.saveRichText(enabled)); }
+    catch (err) { setRichError(err instanceof Error ? err.message : '富文本译文设置未能保存，请重试。'); }
+    finally { setRichBusy(false); }
+  }
   useEffect(() => {
     let active = true;
     Promise.all([
@@ -747,6 +763,27 @@ export function Settings({ bridge }: { bridge: UiBridge }) {
                   <span className={s.switchTrack} />
                 </label>
               </div>
+
+              {bridge.saveRichText && (
+                <div className={s.prefRow}>
+                  <div className={s.prefInfo}>
+                    <strong>富文本译文</strong>
+                    <p>双语对照时保留原文链接、加粗与行内样式；关闭后显示纯文本。</p>
+                    {richError && <p className={s.error} role="alert">{richError}</p>}
+                  </div>
+                  <label className={s.switch}>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label="富文本译文"
+                      checked={rich}
+                      disabled={!ready || richBusy}
+                      onChange={event => void changeRich(event.target.checked)}
+                    />
+                    <span className={s.switchTrack} />
+                  </label>
+                </div>
+              )}
             </div>
           </section>
 

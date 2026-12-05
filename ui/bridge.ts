@@ -117,6 +117,8 @@ export const extensionBridge: UiBridge = {
     return send<string[]>({ type: 'add-auto-site', site: normalized });
   },
   removeAutoSite: site => send<string[]>({ type: 'remove-auto-site', site }),
+  getRichText: () => send<boolean>({ type: 'get-rich-text' }),
+  saveRichText: enabled => send<boolean>({ type: 'save-rich-text', enabled }),
   watchPageState(listener) {
     let tabId: number | undefined;
     void chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => { tabId = tab?.id; });
